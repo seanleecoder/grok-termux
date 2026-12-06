@@ -143,10 +143,8 @@ set_env() {
   local np="${NO_PROXY:-${no_proxy:-}}"
   case ",$np," in *",127.0.0.1,"*) ;; *) np="${np:+$np,}$LOOPBACK" ;; esac
   export NO_PROXY="$np" no_proxy="$np"
+  # grok's Node service reads https_proxy itself, so it uses the proxy too.
   export HTTPS_PROXY="http://127.0.0.1:$PROXY_PORT" https_proxy="http://127.0.0.1:$PROXY_PORT"
-  # Opt-in: the glibc Node daemon resolves via $PREFIX/glibc/etc/resolv.conf
-  # (8.8.8.8); with this it uses the proxy and Android's resolver instead.
-  [ -e "$T/node-env-proxy" ] && export NODE_USE_ENV_PROXY=1
 }
 
 # --- wrapper integrity (the Landlock guard depends on it) ----------------------
@@ -181,7 +179,6 @@ termux_status() {
   done
   lp=$("$PY" -I -c 'import tomllib,sys;print(tomllib.load(open(sys.argv[1],"rb")).get("env",{}).get("LD_PRELOAD",""))' "$GH/config.toml" 2>/dev/null)
   echo "tool LD_PRELOAD: ${lp:-unset} $([ -n "$lp" ] && { [ -f "$lp" ] && echo "(exists)" || echo "(MISSING)"; })"
-  echo "node via proxy:  $([ -e "$T/node-env-proxy" ] && echo on || echo off)"
   echo "grok processes:"
   ps -eo pid,args | grep -E '[a]gent-host|[x]ai-grok' | cut -c1-110 | sed 's/^/  /'
   helper grok-seccomp-exec.py --selftest-uname

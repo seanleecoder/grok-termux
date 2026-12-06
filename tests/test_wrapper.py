@@ -166,10 +166,6 @@ class WrapperTest(unittest.TestCase):
         out = self.grok("x", extra={"NO_PROXY": "corp.example"}).stdout
         self.assertIn("NO_PROXY=corp.example,127.0.0.1,localhost,::1", out)
 
-    def test_node_env_proxy_opt_in(self):
-        open(os.path.join(self.t, "node-env-proxy"), "w").close()
-        self.assertIn("NODE_USE_ENV_PROXY=1", self.grok("x").stdout)
-
     # --- proxy lifecycle ----------------------------------------------------------------
     def test_concurrent_starts_share_one_proxy(self):
         env = dict(self.env)

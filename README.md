@@ -60,9 +60,9 @@ grok --termux-update     # grok update, then re-unpack + patch + smoke test; res
 grok --termux-rollback   # switch to the previous binary (~/.grok/downloads or ~/.grok/termux/rollback)
 ```
 
-Optional: `touch ~/.grok/termux/node-env-proxy` makes the Node service use the
-proxy too (`NODE_USE_ENV_PROXY=1`), so it resolves through Android (Private
-DNS, VPN) instead of the 8.8.8.8 in `$PREFIX/glibc/etc/resolv.conf`.
+grok's Node service reads `https_proxy` itself, so its https traffic also goes
+through the proxy and Android's resolver (Private DNS, VPN); no extra setting
+is needed.
 
 ## Limits
 
