@@ -1,0 +1,270 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# grok (Grok Build unified CLI) on Termux, native, no proot.
+#
+# - Landlock guard: every grok process runs under a seccomp filter that makes
+#   the Landlock syscalls fail with ENOSYS (a Landlock kernel defect restarts
+#   this phone), plus GROK_SANDBOX=off.
+# - glibc runtime: grok unpacks a glibc Node (and Deno) under ~/.grok/runtime;
+#   their PT_INTERP is rewritten in place (same size and mtime, so grok's
+#   unpack check keeps them) to $GLD -> Termux's glibc loader.
+# - DNS: grok's static front end has no /etc/resolv.conf on Android, so its
+#   HTTPS goes through a loopback CONNECT proxy (port 443, public addresses
+#   only) run by Termux Python.
+# - Commands grok runs get termux-exec back and lose the proxy variables via
+#   ~/.grok/config.toml [env] (LD_PRELOAD set, proxy variables emptied); see install.py.
+#
+# Extra commands: grok --termux-status | --termux-update [ARGS] | --termux-rollback
+# Source: ~/src/personal/grok-termux
+set -u
+
+PREFIX_DIR=/data/data/com.termux/files/usr
+PY="$PREFIX_DIR/bin/python3"
+GH="$HOME/.grok"
+T="$GH/termux"
+BIN="$GH/bin/agent-host"
+WRAPPER="$HOME/.local/bin/grok"
+GLD="${GROK_TERMUX_GLD:-/data/data/com.termux/gld}"
+GLIBC_LD="$PREFIX_DIR/glibc/lib/ld-linux-aarch64.so.1"
+LOOPBACK="127.0.0.1,localhost,::1"
+
+say() { echo "[grok-termux] $*" >&2; }
+die() { say "$*"; exit 1; }
+
+guarded() {  # the grok binary under the Landlock-blocking seccomp launcher
+  "$PY" -I -B "$T/grok-seccomp-exec.py" --argv0 grok -- "$BIN" "$@"
+}
+helper() { "$PY" -I -B "$T/$1" "${@:2}"; }
+
+# --- loader link --------------------------------------------------------------
+ensure_gld() {
+  [ "$(readlink "$GLD" 2>/dev/null)" = "$GLIBC_LD" ] && return 0
+  [ -x "$GLIBC_LD" ] || die "Termux glibc is missing (pkg install glibc-repo glibc-runner)"
+  ln -s "$GLIBC_LD" "$GLD.tmp.$$" && mv -Tf "$GLD.tmp.$$" "$GLD" \
+    || { rm -f "$GLD.tmp.$$"; die "cannot create $GLD"; }
+}
+
+# --- unpacked runtime ---------------------------------------------------------
+stamp_for() { echo "$T/.unpacked-$(basename "$(readlink -f "$BIN")")"; }
+
+patch_runtime() {  # fatal for node, warning for deno
+  local d rc=0
+  for d in "$GH"/runtime/*/; do
+    [ -f "${d}node/bin/node" ] || continue
+    helper interp-patch.py "${d}node/bin/node" "$GLD" >/dev/null || rc=1
+    if [ -f "${d}deno/bin/deno" ]; then
+      helper interp-patch.py "${d}deno/bin/deno" "$GLD" >/dev/null \
+        || say "warning: deno in $d not patched (workflows will not start)"
+    fi
+  done
+  return $rc
+}
+
+unpack_and_patch() {  # serialized against other grok starts
+  (
+    flock 8 || exit 1
+    stamp=$(stamp_for)
+    rt=""
+    [ -f "$stamp" ] && rt=$(cat "$stamp")
+    if [ -z "$rt" ] || [ ! -f "$rt/node/bin/node" ]; then
+      out=$(guarded local-admission unpack </dev/null 2>"$T/unpack.err") \
+        || { cat "$T/unpack.err" >&2; echo "[grok-termux] local-admission unpack failed" >&2; exit 1; }
+      rt=$(printf '%s\n' "$out" | tail -n 1)
+      rt=${rt%/}
+      if [ ! -f "$rt/node/bin/node" ]; then  # unexpected output: newest runtime dir with a node
+        rt=$(ls -dt "$GH"/runtime/*/ 2>/dev/null | while read -r d; do
+               [ -f "${d}node/bin/node" ] && { echo "${d%/}"; break; }; done)
+      fi
+      [ -n "$rt" ] && [ -f "$rt/node/bin/node" ] \
+        || { echo "[grok-termux] no unpacked runtime found under $GH/runtime" >&2; exit 1; }
+      printf '%s\n' "$rt" > "$stamp.tmp.$$" && mv -f "$stamp.tmp.$$" "$stamp"
+      extra=$(helper interp-patch.py --scan "$rt")
+      [ -z "$extra" ] || echo "[grok-termux] note: other glibc programs in the runtime (not patched): $extra" >&2
+    fi
+    patch_runtime || { echo "[grok-termux] could not patch the runtime's node" >&2; exit 1; }
+  ) 8>"$T/runtime.lock"
+}
+
+# --- loopback DNS proxy -------------------------------------------------------
+PROXY_PORT=
+proxy_alive() {  # exact process + accepting connections; sets PROXY_PORT
+  local pid port args
+  [ -f "$T/proxy.pid" ] || return 1
+  read -r pid port < "$T/proxy.pid" 2>/dev/null || return 1
+  [[ "$pid" =~ ^[0-9]+$ && "$port" =~ ^[0-9]+$ ]] || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  args=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/cmdline") || return 1
+  [ "$(sed -n 1p <<<"$args")" = "$PY" ] && grep -qxF "$T/grok-dns-proxy.py" <<<"$args" || return 1
+  (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 1
+  PROXY_PORT=$port
+}
+
+start_proxy() {  # $1 = port (0 = any free port); caller holds proxy.lock on fd 9
+  local i
+  rm -f "$T/proxy.pid"
+  setsid "$PY" -I -B "$T/grok-dns-proxy.py" --port "$1" --pidfile "$T/proxy.pid" \
+    --log "$T/proxy.log" </dev/null >/dev/null 2>>"$T/proxy.err" 9>&- &
+  for i in $(seq 1 25); do
+    proxy_alive && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+ensure_proxy() {
+  local want prev
+  exec 9>"$T/proxy.lock"
+  flock 9 || die "cannot lock $T/proxy.lock"
+  if ! proxy_alive; then
+    prev=$(cat "$T/proxy.port" 2>/dev/null)
+    [[ "$prev" =~ ^[0-9]+$ ]] && [ "$prev" -ge 1024 ] && [ "$prev" -le 65535 ] || prev=
+    want=${prev:-0}
+    start_proxy "$want" || { [ "$want" != 0 ] && start_proxy 0; } \
+      || { exec 9>&-; die "cannot start the loopback DNS proxy (see $T/proxy.err)"; }
+    printf '%s\n' "$PROXY_PORT" > "$T/proxy.port.tmp.$$" && mv -f "$T/proxy.port.tmp.$$" "$T/proxy.port"
+    exec 9>&-
+    if [ -n "$prev" ] && [ "$prev" != "$PROXY_PORT" ]; then
+      # A leader started earlier still points at the old port: restart it.
+      HTTPS_PROXY="http://127.0.0.1:$PROXY_PORT" guarded leader kill </dev/null >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+  exec 9>&-
+}
+
+# --- environment for grok and everything it starts ------------------------------
+set_env() {
+  export GROK_SANDBOX=off GROK_DISABLE_AUTOUPDATER=1 GROK_TELEMETRY_ENABLED=0
+  export TMPDIR="${TMPDIR:-$PREFIX_DIR/tmp}"
+  [ -f "$PREFIX_DIR/etc/tls/cert.pem" ] && export SSL_CERT_FILE="$PREFIX_DIR/etc/tls/cert.pem"
+  [ -x "$PREFIX_DIR/bin/termux-open-url" ] && export BROWSER="$PREFIX_DIR/bin/termux-open-url"
+  # grok's glibc Node cannot preload bionic termux-exec; config.toml [env]
+  # gives it back to the commands grok runs.
+  unset LD_PRELOAD
+  local np="${NO_PROXY:-${no_proxy:-}}"
+  case ",$np," in *",127.0.0.1,"*) ;; *) np="${np:+$np,}$LOOPBACK" ;; esac
+  export NO_PROXY="$np" no_proxy="$np"
+  export HTTPS_PROXY="http://127.0.0.1:$PROXY_PORT" https_proxy="http://127.0.0.1:$PROXY_PORT"
+  # Opt-in: the glibc Node daemon resolves via $PREFIX/glibc/etc/resolv.conf
+  # (8.8.8.8); with this it uses the proxy and Android's resolver instead.
+  [ -e "$T/node-env-proxy" ] && export NODE_USE_ENV_PROXY=1
+}
+
+# --- wrapper integrity (the Landlock guard depends on it) ----------------------
+check_wrapper() {
+  local first
+  if [ -f "$T/grok-wrapper.bak" ] && ! cmp -s "$T/grok-wrapper.bak" "$WRAPPER"; then
+    cp -f "$T/grok-wrapper.bak" "$WRAPPER.tmp.$$" && chmod 700 "$WRAPPER.tmp.$$" \
+      && mv -f "$WRAPPER.tmp.$$" "$WRAPPER"
+    say "WARNING: $WRAPPER had been changed; restored the guarded wrapper"
+  fi
+  first=$(command -v grok 2>/dev/null)
+  [ "$first" = "$WRAPPER" ] || say "WARNING: 'grok' on PATH is $first, not the guarded $WRAPPER"
+}
+
+# --- read-only status ----------------------------------------------------------
+termux_status() {
+  local d st pid port lp
+  echo "wrapper:  $WRAPPER ($(cmp -s "$T/grok-wrapper.bak" "$WRAPPER" && echo matches install || echo DIFFERS from install))"
+  echo "on PATH:  $(type -ap grok 2>/dev/null | awk '!seen[$0]++' | paste -sd' ')"
+  case ":$PATH:" in *":$GH/bin:"*) echo "WARNING:  $GH/bin is on PATH (unguarded grok)";; esac
+  echo "binary:   $(readlink -f "$BIN" 2>/dev/null || echo MISSING)"
+  echo "loader:   $GLD -> $(readlink "$GLD" 2>/dev/null || echo MISSING)"
+  if proxy_alive; then echo "proxy:    127.0.0.1:$PROXY_PORT (pid $(cut -d' ' -f1 "$T/proxy.pid"))"
+  else echo "proxy:    not running (starts with the next grok)"; fi
+  for d in "$GH"/runtime/*/; do
+    [ -d "$d" ] || continue
+    for f in node/bin/node deno/bin/deno; do
+      [ -f "$d$f" ] || continue
+      if helper interp-patch.py --check "$d$f" "$GLD" >/dev/null 2>&1; then st=patched; else st="NOT patched"; fi
+      echo "runtime:  $(basename "$d") $f $st"
+    done
+  done
+  lp=$("$PY" -I -c 'import tomllib,sys;print(tomllib.load(open(sys.argv[1],"rb")).get("env",{}).get("LD_PRELOAD",""))' "$GH/config.toml" 2>/dev/null)
+  echo "tool LD_PRELOAD: ${lp:-unset} $([ -n "$lp" ] && { [ -f "$lp" ] && echo "(exists)" || echo "(MISSING)"; })"
+  echo "node via proxy:  $([ -e "$T/node-env-proxy" ] && echo on || echo off)"
+  echo "grok processes:"
+  ps -eo pid,args | grep -E '[a]gent-host|[x]ai-grok' | cut -c1-110 | sed 's/^/  /'
+  helper grok-seccomp-exec.py --selftest-uname
+  helper grok-seccomp-exec.py --selftest-landlock
+  [ -x "$BIN" ] && guarded --version
+}
+
+# --- rollback / update ------------------------------------------------------------
+relink() {  # $1 = file name under downloads
+  ln -s "../downloads/$1" "$BIN.tmp.$$" && mv -Tf "$BIN.tmp.$$" "$BIN"
+}
+
+termux_rollback() {
+  local cur cand name
+  ensure_gld
+  cur=$(readlink -f "$BIN" 2>/dev/null)
+  cand=$(for f in "$GH"/downloads/agent-host-*-linux-aarch64 "$T"/rollback/agent-host-*-linux-aarch64; do
+           [ -f "$f" ] && [ -x "$f" ] && [ "$(readlink -f "$f")" != "$cur" ] \
+             && [ "$(basename "$f")" != "$(basename "$cur")" ] && stat -c '%Y %n' "$f"
+         done | sort -rn | head -n 1 | cut -d' ' -f2-)
+  [ -n "$cand" ] || die "no other version in $GH/downloads or $T/rollback"
+  name=$(basename "$cand")
+  [ -f "$GH/downloads/$name" ] || cp -p "$cand" "$GH/downloads/$name" || die "cannot restore $name"
+  relink "$name" || die "cannot switch $BIN"
+  guarded leader kill </dev/null >/dev/null 2>&1 || true
+  unpack_and_patch || die "runtime of $name could not be prepared"
+  guarded --version || die "$name does not run"
+  say "switched to $name"
+}
+
+termux_update() {
+  local cur cursha new newsha urc diag
+  cur=$(readlink -f "$BIN" 2>/dev/null)
+  [ -n "$cur" ] && [ -f "$cur" ] || die "$BIN does not point at an existing binary"
+  cursha=$(sha256sum "$cur" | cut -d' ' -f1)
+  mkdir -p "$T/rollback"
+  [ -f "$T/rollback/$(basename "$cur")" ] || cp -p "$cur" "$T/rollback/$(basename "$cur")"
+  ls -t "$T"/rollback/agent-host-* 2>/dev/null | tail -n +3 | xargs -r rm -f
+  diag="$T/update.err"
+  # An explicit update is not an automatic one: lift the auto-update switch for this call.
+  GROK_DISABLE_AUTOUPDATER= guarded update "$@" 2>"$diag"
+  urc=$?
+  check_wrapper   # always, whatever the update did
+  new=$(readlink -f "$BIN" 2>/dev/null)
+  newsha=$([ -f "$new" ] && sha256sum "$new" | cut -d' ' -f1)
+  if [ "$new" = "$cur" ] && [ "$newsha" = "$cursha" ]; then
+    [ $urc -eq 0 ] || cat "$diag" >&2
+    return $urc
+  fi
+  guarded leader kill </dev/null >/dev/null 2>&1 || true
+  if unpack_and_patch 2>>"$diag" && guarded agent-host warm </dev/null >/dev/null 2>>"$diag" \
+     && guarded --version </dev/null >/dev/null 2>>"$diag"; then
+    say "updated to $(basename "$new"); previous kept in $T/rollback"
+    return 0
+  fi
+  say "the new version failed its checks; restoring $(basename "$cur")"
+  rm -f "$(stamp_for)"
+  if [ "$new" != "$cur" ] || [ "$newsha" != "$cursha" ]; then
+    [ "$(sha256sum "$GH/downloads/$(basename "$cur")" 2>/dev/null | cut -d' ' -f1)" = "$cursha" ] \
+      || cp -p "$T/rollback/$(basename "$cur")" "$GH/downloads/$(basename "$cur")"
+    relink "$(basename "$cur")"
+  fi
+  cat "$diag" >&2
+  unpack_and_patch || true
+  return 1
+}
+
+# --- main -----------------------------------------------------------------------
+case "${1:-}" in
+  --termux-status) termux_status; exit $? ;;
+  --termux-rollback) termux_rollback; exit $? ;;
+esac
+
+[ -x "$BIN" ] || die "missing $BIN (try: grok --termux-rollback)"
+ensure_gld
+unpack_and_patch || die "the grok runtime could not be prepared"
+ensure_proxy
+set_env
+
+if [ "${1:-}" = "--termux-update" ]; then
+  shift
+  termux_update "$@"
+  exit $?
+fi
+
+exec "$PY" -I -B "$T/grok-seccomp-exec.py" --argv0 grok -- "$BIN" "$@"
