@@ -427,7 +427,7 @@ termux_update() {
   # (not '') leaves the updater default signal handling, so Ctrl-C still stops it.
   (
     trap ':' INT TERM HUP
-    GROK_DISABLE_AUTOUPDATER= guarded update "$@" 2>"$diag"
+    GROK_DISABLE_AUTOUPDATER='' guarded update "$@" 2>"$diag"
     rc=$?
     exit "$rc"
   )
