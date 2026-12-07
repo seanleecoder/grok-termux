@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/python3 -I -B
+#!/data/data/com.termux/files/usr/bin/python3 -IB
 """Inspect or rewrite an ELF's PT_INTERP in place, keeping size and mtime.
 
 grok re-unpacks its runtime when a file's recorded size or mtime differs, so

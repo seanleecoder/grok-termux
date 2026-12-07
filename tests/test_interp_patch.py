@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ def read_bytes(path):
 class InterpPatchTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.elf = os.path.join(self.dir, "node")
         with open(self.elf, "wb") as f:
             f.write(make_elf.build())

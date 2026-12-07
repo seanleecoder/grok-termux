@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/python3 -I -B
+#!/data/data/com.termux/files/usr/bin/python3 -IB
 """Exec a program with Landlock syscalls blocked by a seccomp filter (AArch64 only).
 
 The filter makes landlock_create_ruleset/add_rule/restrict_self (444/445/446)

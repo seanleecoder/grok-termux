@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/python3 -I -B
+#!/data/data/com.termux/files/usr/bin/python3 -IB
 """Write a minimal (non-runnable) 64-bit ELF with a PT_INTERP field.
 
 usage: make_elf.py PATH [INTERP]

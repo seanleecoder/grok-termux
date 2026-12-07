@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import importlib.util
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -38,7 +40,7 @@ async def read_status(reader):
 
 class ProxyTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.saved = (gp.ALLOW_IP, set(gp.ALLOWED_PORTS), gp.IDLE_TIMEOUT, gp.POLL)
+        self.saved = (gp.ALLOW_IP, set(gp.ALLOWED_PORTS), gp.IDLE_TIMEOUT, gp.POLL, gp.AUTH_TOKEN)
         self.mode = "echo"
         self.upstream_gone = asyncio.Event()
         self.upstream = await asyncio.start_server(self.serve_upstream, "127.0.0.1", 0)
@@ -54,7 +56,7 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         except BaseException:
             pass
         self.upstream.close()
-        gp.ALLOW_IP, gp.ALLOWED_PORTS, gp.IDLE_TIMEOUT, gp.POLL = self.saved
+        gp.ALLOW_IP, gp.ALLOWED_PORTS, gp.IDLE_TIMEOUT, gp.POLL, gp.AUTH_TOKEN = self.saved
 
     async def serve_upstream(self, r, w):
         try:
@@ -88,10 +90,10 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         gp.ALLOW_IP = lambda ip: True
         gp.ALLOWED_PORTS = {self.up_port}
 
-    async def connect(self, target):
+    async def connect(self, target, extra=b""):
         r, w = await asyncio.open_connection("127.0.0.1", self.port)
         try:
-            w.write(b"CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target.encode(), target.encode()))
+            w.write(b"CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (target.encode(), target.encode(), extra))
             await w.drain()
             return r, w, await read_status(r)
         except BaseException:
@@ -102,6 +104,30 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         r, w = await asyncio.open_connection("127.0.0.1", self.port)
         w.write(b"GET http://x/ HTTP/1.1\r\n\r\n")
         self.assertIn("405", await read_status(r))
+        w.close()
+
+    async def test_auth_token_required_when_set(self):
+        self.allow_local()
+        gp.AUTH_TOKEN = b"0123456789abcdefTOKEN"
+        target = "127.0.0.1:%d" % self.up_port
+        good = b"Proxy-Authorization: Basic %s\r\n" % base64.b64encode(b"grok:" + gp.AUTH_TOKEN)
+        for extra in (b"", b"Proxy-Authorization: Basic %s\r\n" % base64.b64encode(b"grok:wrong"),
+                      b"Proxy-Authorization: Bearer %s\r\n" % gp.AUTH_TOKEN,
+                      b"Proxy-Authorization: Basic !!notbase64\r\n"):
+            _, w, status = await self.connect(target, extra)
+            self.assertIn("407", status, extra)
+            w.close()
+        r, w, status = await self.connect(target, good.replace(b"Proxy-Authorization", b"proxy-AUTHORIZATION"))
+        self.assertIn("200", status)
+        w.write(b"hi")
+        w.write_eof()
+        self.assertEqual(await asyncio.wait_for(r.read(), 5), b"ECHO:hi")
+        w.close()
+
+    async def test_no_auth_by_default(self):
+        self.allow_local()
+        _, w, status = await self.connect("127.0.0.1:%d" % self.up_port)
+        self.assertIn("200", status)
         w.close()
 
     async def test_refuses_other_ports(self):
@@ -306,9 +332,56 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(proxy, return_exceptions=True)
 
 
+class HelpersTest(unittest.TestCase):
+    def test_printable_escapes_and_caps(self):
+        self.assertEqual(gp.printable("example.com"), "example.com")
+        self.assertEqual(gp.printable("a\x1b[2Jb\nc\\"), "a\\x1b[2Jb\\nc\\\\")
+        long = gp.printable("x" * 1000)
+        self.assertTrue(long.startswith("x" * gp.LOG_HOST_MAX))
+        self.assertTrue(long.endswith("...(1000 chars)"))
+
+    def test_log_never_holds_control_characters(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        saved = gp.LOG_PATH
+        gp.LOG_PATH = os.path.join(d, "log")
+        try:
+            gp.log("resolve %s failed" % gp.printable("evil\x1b]0;title\x07\x00host"))
+        finally:
+            gp.LOG_PATH = saved
+        text = read(os.path.join(d, "log"))
+        self.assertEqual(text.count("\n"), 1)
+        self.assertFalse(any(c in text for c in "\x1b\x07\x00"))
+
+    def test_options(self):
+        def run(*args):
+            return subprocess.run([sys.executable, "-I", "-B", PROXY, *args], capture_output=True, text=True)
+        p = run("--help")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("usage:", p.stdout)
+        for args in (["--port", "0", "--log"], ["--port", "0", "--pidfile"], ["--port", "0", "--auth-file"],
+                     ["--port"], ["--bogus"], ["--port", "70000"]):
+            p = run(*args)
+            self.assertNotEqual(p.returncode, 0, args)
+            self.assertNotIn("Traceback", p.stderr, args)
+
+    def test_short_token_refused(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        tok = os.path.join(d, "token")
+        with open(tok, "w") as f:
+            f.write("short\n")
+        p = subprocess.run([sys.executable, "-I", "-B", PROXY, "--port", "0", "--auth-file", tok],
+                           capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("at least 16", p.stderr)
+        self.assertNotIn("short", p.stderr.replace(tok, ""))
+
+
 class ProcessTest(unittest.TestCase):
     def test_sigterm_stops_with_open_connection(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         pidfile = os.path.join(d, "proxy.pid")
         p = subprocess.Popen([sys.executable, "-I", "-B", PROXY, "--port", "0", "--pidfile", pidfile])
         s = None
@@ -332,6 +405,7 @@ class ProcessTest(unittest.TestCase):
 
     def test_pidfile_written_and_removed_on_sigterm(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         pidfile, logf = os.path.join(d, "proxy.pid"), os.path.join(d, "proxy.log")
         p = subprocess.Popen([sys.executable, "-I", "-B", PROXY, "--port", "0",
                               "--pidfile", pidfile, "--log", logf])
@@ -351,6 +425,7 @@ class ProcessTest(unittest.TestCase):
 
     def test_foreign_pidfile_is_left_alone(self):
         d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
         pidfile = os.path.join(d, "proxy.pid")
         p = subprocess.Popen([sys.executable, "-I", "-B", PROXY, "--port", "0", "--pidfile", pidfile])
         try:

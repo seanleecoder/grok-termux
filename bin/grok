@@ -2,20 +2,23 @@
 # grok (Grok Build unified CLI) on Termux, native, no proot.
 #
 # - Landlock guard: every grok process runs under a seccomp filter that makes
-#   the Landlock syscalls fail with ENOSYS (a Landlock kernel defect restarts
-#   this phone), plus GROK_SANDBOX=off.
+#   the Landlock syscalls fail with ENOSYS (on some Android vendor kernels a
+#   Landlock call restarts the device), plus GROK_SANDBOX=off.
 # - glibc runtime: grok unpacks a glibc Node (and Deno) under ~/.grok/runtime;
 #   their PT_INTERP is rewritten in place (same size and mtime, so grok's
 #   unpack check keeps them) to $GLD -> Termux's glibc loader.
 # - DNS: grok's static front end has no /etc/resolv.conf on Android, so its
 #   HTTPS goes through a loopback CONNECT proxy (port 443, public addresses
-#   only) run by Termux Python.
+#   only; optionally requiring a per-install token) run by Termux Python.
 # - Commands grok runs get termux-exec back and lose the proxy variables via
 #   ~/.grok/config.toml [env] (LD_PRELOAD set, proxy variables emptied); see install.py.
 #
 # Extra commands: grok --termux-status | --termux-update [ARGS] | --termux-rollback
-# Source: ~/src/personal/grok-termux
+#                 | --termux-proxy-auth on|off
+# Source: https://github.com/seanleecoder/grok-termux
 set -u
+
+GROK_TERMUX_VERSION=0.1.0
 
 PREFIX_DIR=/data/data/com.termux/files/usr
 PY="$PREFIX_DIR/bin/python3"
@@ -40,7 +43,7 @@ helper() { "$PY" -I -B "$T/$1" "${@:2}" 10<&-; }
 # --- loader link --------------------------------------------------------------
 ensure_gld() {
   [ "$(readlink "$GLD" 2>/dev/null)" = "$GLIBC_LD" ] && return 0
-  [ -x "$GLIBC_LD" ] || die "Termux glibc is missing (pkg install glibc-repo glibc-runner)"
+  [ -x "$GLIBC_LD" ] || die "Termux glibc is missing (pkg install glibc-repo && pkg install glibc-runner)"
   ln -s "$GLIBC_LD" "$GLD.tmp.$$" && mv -Tf "$GLD.tmp.$$" "$GLD" \
     || { rm -f "$GLD.tmp.$$"; die "cannot create $GLD"; }
 }
@@ -83,24 +86,63 @@ unpack_and_patch() {  # serialized against other grok starts
 }
 
 # --- loopback DNS proxy -------------------------------------------------------
+# With $TOKEN_FILE present (grok --termux-proxy-auth on) the proxy requires the
+# token as the Basic proxy password, so other apps on the phone cannot use it.
+TOKEN_FILE="$T/proxy.token"
 PROXY_PORT=
-proxy_alive() {  # exact process + accepting connections; sets PROXY_PORT
-  local pid port args
+PROXY_PID=
+proxy_running() {  # exact process; sets PROXY_PID and PROXY_ARGS
+  local pid port
+  PROXY_PID=
   [ -f "$T/proxy.pid" ] || return 1
   read -r pid port < "$T/proxy.pid" 2>/dev/null || return 1
   [[ "$pid" =~ ^[0-9]+$ && "$port" =~ ^[0-9]+$ ]] || return 1
   [ -r "/proc/$pid/cmdline" ] || return 1
-  args=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/cmdline") || return 1
-  [ "$(sed -n 1p <<<"$args")" = "$PY" ] && grep -qxF "$T/grok-dns-proxy.py" <<<"$args" || return 1
+  PROXY_ARGS=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/cmdline") || return 1
+  [ "$(sed -n 1p <<<"$PROXY_ARGS")" = "$PY" ] && grep -qxF "$T/grok-dns-proxy.py" <<<"$PROXY_ARGS" || return 1
+  PROXY_PID=$pid
+  PROXY_PORT=$port
+}
+
+proxy_alive() {  # running in the current auth mode + accepting connections; sets PROXY_PORT
+  local port
+  proxy_running || return 1
+  port=$PROXY_PORT
+  PROXY_PORT=
+  if [ -f "$TOKEN_FILE" ]; then
+    grep -qxF -- "--auth-file" <<<"$PROXY_ARGS" || return 1
+  else
+    grep -qxF -- "--auth-file" <<<"$PROXY_ARGS" && return 1
+  fi
   (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 1
   PROXY_PORT=$port
 }
 
-start_proxy() {  # $1 = port (0 = any free port); caller holds proxy.lock on fd 9
+proxy_url() {  # never printed: it can carry the token
+  local token
+  if [ -f "$TOKEN_FILE" ] && token=$(cat -- "$TOKEN_FILE" 2>/dev/null) && [ -n "$token" ]; then
+    printf 'http://grok:%s@127.0.0.1:%s' "$token" "$PROXY_PORT"
+  else
+    printf 'http://127.0.0.1:%s' "$PROXY_PORT"
+  fi
+}
+
+stop_proxy() {  # caller holds proxy.lock on fd 9
   local i
+  proxy_running || return 0
+  kill "$PROXY_PID" 2>/dev/null || return 0
+  for i in $(seq 1 25); do
+    [ -d "/proc/$PROXY_PID" ] || return 0
+    sleep 0.2
+  done
+}
+
+start_proxy() {  # $1 = port (0 = any free port); caller holds proxy.lock on fd 9
+  local i auth=()
   rm -f "$T/proxy.pid"
+  [ -f "$TOKEN_FILE" ] && auth=(--auth-file "$TOKEN_FILE")
   setsid "$PY" -I -B "$T/grok-dns-proxy.py" --port "$1" --pidfile "$T/proxy.pid" \
-    --log "$T/proxy.log" </dev/null >/dev/null 2>>"$T/proxy.err" 9>&- 10<&- &
+    --log "$T/proxy.log" "${auth[@]}" </dev/null >/dev/null 2>>"$T/proxy.err" 9>&- 10<&- &
   for i in $(seq 1 25); do
     proxy_alive && return 0
     sleep 0.2
@@ -109,10 +151,12 @@ start_proxy() {  # $1 = port (0 = any free port); caller holds proxy.lock on fd 
 }
 
 ensure_proxy() {
-  local want prev
+  local want prev replaced=
   exec 9>"$T/proxy.lock"
   flock 9 || die "cannot lock $T/proxy.lock"
   if ! proxy_alive; then
+    # Still running but not usable: the other auth mode, or not accepting.
+    if proxy_running; then replaced=1; stop_proxy; fi
     prev=$(cat "$T/proxy.port" 2>/dev/null)
     [[ "$prev" =~ ^[0-9]+$ ]] && [ "$prev" -ge 1024 ] && [ "$prev" -le 65535 ] || prev=
     want=${prev:-0}
@@ -120,9 +164,9 @@ ensure_proxy() {
       || { exec 9>&-; die "cannot start the loopback DNS proxy (see $T/proxy.err)"; }
     printf '%s\n' "$PROXY_PORT" > "$T/proxy.port.tmp.$$" && mv -f "$T/proxy.port.tmp.$$" "$T/proxy.port"
     exec 9>&-
-    if [ -n "$prev" ] && [ "$prev" != "$PROXY_PORT" ]; then
-      # A leader started earlier still points at the old port: restart it.
-      HTTPS_PROXY="http://127.0.0.1:$PROXY_PORT" guarded leader kill </dev/null >/dev/null 2>&1 || true
+    if [ -n "$replaced" ] || { [ -n "$prev" ] && [ "$prev" != "$PROXY_PORT" ]; }; then
+      # A leader started earlier still points at the old port or URL: restart it.
+      HTTPS_PROXY="$(proxy_url)" guarded leader kill </dev/null >/dev/null 2>&1 || true
     fi
     return 0
   fi
@@ -145,7 +189,9 @@ set_proxy_env() {
   case ",$np," in *",127.0.0.1,"*) ;; *) np="${np:+$np,}$LOOPBACK" ;; esac
   export NO_PROXY="$np" no_proxy="$np"
   # grok's Node service reads https_proxy itself, so it uses the proxy too.
-  export HTTPS_PROXY="http://127.0.0.1:$PROXY_PORT" https_proxy="http://127.0.0.1:$PROXY_PORT"
+  local url
+  url=$(proxy_url)
+  export HTTPS_PROXY="$url" https_proxy="$url"
 }
 
 # --- wrapper integrity (the Landlock guard depends on it) ----------------------
@@ -163,6 +209,7 @@ check_wrapper() {
 # --- read-only status ----------------------------------------------------------
 termux_status() {
   local d f st lp binary
+  echo "grok-termux $GROK_TERMUX_VERSION"
   echo "wrapper:  $WRAPPER ($(cmp -s "$T/grok-wrapper.bak" "$WRAPPER" && echo matches install || echo DIFFERS from install))"
   echo "on PATH:  $(type -ap grok 2>/dev/null | awk '!seen[$0]++' | paste -sd' ')"
   case ":$PATH:" in *":$GH/bin:"*) echo "WARNING:  $GH/bin is on PATH (unguarded grok)";; esac
@@ -177,6 +224,7 @@ termux_status() {
   echo "loader:   $GLD -> $(readlink "$GLD" 2>/dev/null || echo MISSING)"
   if proxy_alive; then echo "proxy:    127.0.0.1:$PROXY_PORT (pid $(cut -d' ' -f1 "$T/proxy.pid"))"
   else echo "proxy:    not running (starts with the next grok)"; fi
+  if [ -f "$TOKEN_FILE" ]; then echo "proxy auth: on (token in $TOKEN_FILE)"; else echo "proxy auth: off"; fi
   if [ -d "$GH/runtime" ]; then  # runtime dirs at any depth, as unpack may report
     while IFS= read -r -d '' d; do
       for f in node/bin/node deno/bin/deno; do
@@ -306,6 +354,29 @@ termux_rollback() {
   say "switched to $name"
 }
 
+termux_proxy_auth() {  # on | off: switch the proxy's token requirement
+  local tmp token
+  case "${1:-}" in
+    on)
+      if [ ! -f "$TOKEN_FILE" ]; then
+        token=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)
+        [ "${#token}" -eq 32 ] || die "cannot generate a proxy token"
+        tmp=$(mktemp -- "$TOKEN_FILE.XXXXXXXX") || die "cannot write $TOKEN_FILE"
+        { chmod 600 -- "$tmp" && printf '%s\n' "$token" > "$tmp" && mv -Tf -- "$tmp" "$TOKEN_FILE"; } \
+          || { rm -f -- "$tmp"; die "cannot write $TOKEN_FILE"; }
+      fi ;;
+    off) rm -f -- "$TOKEN_FILE" || die "cannot remove $TOKEN_FILE" ;;
+    *) die "usage: grok --termux-proxy-auth on|off" ;;
+  esac
+  exec 9>"$T/proxy.lock"
+  flock 9 || die "cannot lock $T/proxy.lock"
+  stop_proxy
+  exec 9>&-
+  # The leader keeps the proxy URL it started with: restart it on the next grok.
+  guarded leader kill </dev/null >/dev/null 2>&1 || true
+  say "proxy authentication $1; it applies from the next grok start"
+}
+
 prepare() {
   ensure_gld
   unpack_and_patch || die "the grok runtime could not be prepared"
@@ -410,6 +481,10 @@ case "${1:-}" in
   --termux-rollback)
     lock_install -x
     termux_rollback
+    exit $? ;;
+  --termux-proxy-auth)
+    lock_install -x
+    termux_proxy_auth "${2:-}"
     exit $? ;;
 esac
 lock_install -s
