@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-07
+
+First public release. Tested with grok 2.0.13 on a Samsung Galaxy SM-S942B
+(Android 17) with termux-exec 2.5.0 and Python 3.14.
+
+### Added
+
+- `bin/grok` wrapper: runs every grok process under a seccomp filter that
+  blocks the Landlock syscalls, patches grok's unpacked glibc runtime to use
+  Termux's glibc loader, and starts a loopback HTTPS CONNECT proxy for DNS.
+- `grok --termux-status`, `--termux-update` (with automatic rollback),
+  `--termux-rollback` and `--termux-proxy-auth on|off` (opt-in token for the
+  loopback proxy).
+- `install.py`: installs the wrapper and helpers, adds the needed keys to
+  `~/.grok/config.toml`, detects the device's termux-exec library, warns
+  about missing prerequisites and PATH order; `--dry-run` and `--uninstall`.
+- Test suite (unittest), CI for the parts that run off Termux.

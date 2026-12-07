@@ -1,0 +1,57 @@
+name: Bug report
+description: Something does not work on your phone
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste `~/.grok/auth.json`, `~/.grok/termux/proxy.token` or any other credential.**
+        Security problems go through private vulnerability reporting (see SECURITY.md), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: grok --termux-status
+      description: Output of `grok --termux-status`. Check it for anything private before pasting.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device and Android version
+      placeholder: e.g. Samsung Galaxy SM-S942B, Android 17
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel (uname -r)
+    validations:
+      required: true
+  - type: input
+    id: termux
+    attributes:
+      label: Termux source and version
+      placeholder: e.g. F-Droid 0.118.3, termux-exec 2.5.0
+    validations:
+      required: true
+  - type: dropdown
+    id: restart
+    attributes:
+      label: Did the phone restart?
+      options: ["No", "Yes"]
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: From ~/.grok/termux/proxy.log, proxy.err, update.err or unpack.err.
+      render: text

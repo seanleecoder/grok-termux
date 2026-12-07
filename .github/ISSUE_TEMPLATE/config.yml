@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/seanleecoder/grok-termux/security/advisories/new
+    about: Please report vulnerabilities privately.
+  - name: Problems with grok itself
+    url: https://docs.grok.com/build/whats-new
+    about: grok-termux is unofficial; problems with grok on supported platforms belong to xAI.

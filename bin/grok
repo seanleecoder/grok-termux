@@ -128,22 +128,22 @@ proxy_url() {  # never printed: it can carry the token
 }
 
 stop_proxy() {  # caller holds proxy.lock on fd 9
-  local i
+  local _
   proxy_running || return 0
   kill "$PROXY_PID" 2>/dev/null || return 0
-  for i in $(seq 1 25); do
+  for _ in $(seq 1 25); do
     [ -d "/proc/$PROXY_PID" ] || return 0
     sleep 0.2
   done
 }
 
 start_proxy() {  # $1 = port (0 = any free port); caller holds proxy.lock on fd 9
-  local i auth=()
+  local _ auth=()
   rm -f "$T/proxy.pid"
   [ -f "$TOKEN_FILE" ] && auth=(--auth-file "$TOKEN_FILE")
   setsid "$PY" -I -B "$T/grok-dns-proxy.py" --port "$1" --pidfile "$T/proxy.pid" \
     --log "$T/proxy.log" "${auth[@]}" </dev/null >/dev/null 2>>"$T/proxy.err" 9>&- 10<&- &
-  for i in $(seq 1 25); do
+  for _ in $(seq 1 25); do
     proxy_alive && return 0
     sleep 0.2
   done
@@ -264,6 +264,7 @@ file_sha() {
 }
 
 check_candidate() {  # prepare these exact bytes without touching the active link
+  # shellcheck disable=SC2034  # read by guarded and unpack_and_patch (dynamic scope)
   local BIN="$1"
   unpack_and_patch && guarded --version </dev/null >/dev/null
 }
