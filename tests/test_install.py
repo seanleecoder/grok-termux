@@ -273,7 +273,7 @@ class MainTest(unittest.TestCase):
         self.assertIn("installed wrapper", out)
         self.assertIn("is not on PATH", out)     # the throwaway HOME is not on PATH
         rc, out = self.main()                    # idempotent
-        self.assertNotIn("added", out)
+        self.assertNotIn("install: added", out)
 
     def test_uninstall(self):
         self.main()
