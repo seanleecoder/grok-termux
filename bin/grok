@@ -22,6 +22,7 @@ PY="$PREFIX_DIR/bin/python3"
 GH="$HOME/.grok"
 T="$GH/termux"
 BIN="$GH/bin/agent-host"
+PENDING="$T/update.pending"
 WRAPPER="$HOME/.local/bin/grok"
 GLD="${GROK_TERMUX_GLD:-/data/data/com.termux/gld}"
 GLIBC_LD="$PREFIX_DIR/glibc/lib/ld-linux-aarch64.so.1"
@@ -31,9 +32,10 @@ say() { echo "[grok-termux] $*" >&2; }
 die() { say "$*"; exit 1; }
 
 guarded() {  # the grok binary under the Landlock-blocking seccomp launcher
-  "$PY" -I -B "$T/grok-seccomp-exec.py" --argv0 grok -- "$BIN" "$@"
+  # The supervising shell retains the installation lock during this call.
+  "$PY" -I -B "$T/grok-seccomp-exec.py" --argv0 grok -- "$BIN" "$@" 10<&-
 }
-helper() { "$PY" -I -B "$T/$1" "${@:2}"; }
+helper() { "$PY" -I -B "$T/$1" "${@:2}" 10<&-; }
 
 # --- loader link --------------------------------------------------------------
 ensure_gld() {
@@ -44,43 +46,39 @@ ensure_gld() {
 }
 
 # --- unpacked runtime ---------------------------------------------------------
-stamp_for() { echo "$T/.unpacked-$(basename "$(readlink -f "$BIN")")"; }
-
-patch_runtime() {  # fatal for node, warning for deno
-  local d rc=0
-  for d in "$GH"/runtime/*/; do
-    [ -f "${d}node/bin/node" ] || continue
-    helper interp-patch.py "${d}node/bin/node" "$GLD" >/dev/null || rc=1
-    if [ -f "${d}deno/bin/deno" ]; then
-      helper interp-patch.py "${d}deno/bin/deno" "$GLD" >/dev/null \
-        || say "warning: deno in $d not patched (workflows will not start)"
-    fi
-  done
-  return $rc
+patch_runtime() {  # $1 = the active runtime dir: fatal for node, warning for deno
+  local node deno="already patched" extra
+  node=$(helper interp-patch.py "$1/node/bin/node" "$GLD" 8>&-) || return 1
+  if [ -f "$1/deno/bin/deno" ]; then
+    deno=$(helper interp-patch.py "$1/deno/bin/deno" "$GLD" 8>&-) \
+      || { deno="already patched"; say "warning: deno in $1 not patched (workflows will not start)"; }
+  fi
+  if [ "$node" != "already patched" ] || [ "$deno" != "already patched" ]; then
+    extra=$(helper interp-patch.py --scan "$1" 8>&-)
+    [ -z "$extra" ] || say "note: other glibc programs in the runtime (not patched): $extra"
+  fi
+  return 0
 }
 
 unpack_and_patch() {  # serialized against other grok starts
   (
+    local out root line candidate rt=""
     flock 8 || exit 1
-    stamp=$(stamp_for)
-    rt=""
-    [ -f "$stamp" ] && rt=$(cat "$stamp")
-    if [ -z "$rt" ] || [ ! -f "$rt/node/bin/node" ]; then
-      out=$(guarded local-admission unpack </dev/null 2>"$T/unpack.err") \
-        || { cat "$T/unpack.err" >&2; echo "[grok-termux] local-admission unpack failed" >&2; exit 1; }
-      rt=$(printf '%s\n' "$out" | tail -n 1)
-      rt=${rt%/}
-      if [ ! -f "$rt/node/bin/node" ]; then  # unexpected output: newest runtime dir with a node
-        rt=$(ls -dt "$GH"/runtime/*/ 2>/dev/null | while read -r d; do
-               [ -f "${d}node/bin/node" ] && { echo "${d%/}"; break; }; done)
-      fi
-      [ -n "$rt" ] && [ -f "$rt/node/bin/node" ] \
-        || { echo "[grok-termux] no unpacked runtime found under $GH/runtime" >&2; exit 1; }
-      printf '%s\n' "$rt" > "$stamp.tmp.$$" && mv -f "$stamp.tmp.$$" "$stamp"
-      extra=$(helper interp-patch.py --scan "$rt")
-      [ -z "$extra" ] || echo "[grok-termux] note: other glibc programs in the runtime (not patched): $extra" >&2
-    fi
-    patch_runtime || { echo "[grok-termux] could not patch the runtime's node" >&2; exit 1; }
+    # Grok reports its selected runtime as a full path on stdout, even when
+    # it reuses an existing unpack. Other output lines can contain diagnostics.
+    out=$(guarded local-admission unpack </dev/null 2>"$T/unpack.err" 8>&-) \
+      || { cat "$T/unpack.err" >&2; die "local-admission unpack failed"; }
+    root=$(readlink -e -- "$GH/runtime") || die "no unpacked runtime found under $GH/runtime"
+    while IFS= read -r line; do
+      line=${line%$'\r'}
+      [[ "$line" == /* ]] || continue
+      candidate=$(readlink -e -- "$line" 2>/dev/null) || continue
+      [[ "$candidate" == "$root/"* && -f "$candidate/node/bin/node" ]] || continue
+      [ -z "$rt" ] || [ "$rt" = "$candidate" ] || die "unpack reported multiple runtime directories"
+      rt=$candidate
+    done <<< "$out"
+    [ -n "$rt" ] || die "unpack did not report a runtime directory under $GH/runtime"
+    patch_runtime "$rt" || die "could not patch the runtime's node"
   ) 8>"$T/runtime.lock"
 }
 
@@ -102,7 +100,7 @@ start_proxy() {  # $1 = port (0 = any free port); caller holds proxy.lock on fd 
   local i
   rm -f "$T/proxy.pid"
   setsid "$PY" -I -B "$T/grok-dns-proxy.py" --port "$1" --pidfile "$T/proxy.pid" \
-    --log "$T/proxy.log" </dev/null >/dev/null 2>>"$T/proxy.err" 9>&- &
+    --log "$T/proxy.log" </dev/null >/dev/null 2>>"$T/proxy.err" 9>&- 10<&- &
   for i in $(seq 1 25); do
     proxy_alive && return 0
     sleep 0.2
@@ -132,7 +130,7 @@ ensure_proxy() {
 }
 
 # --- environment for grok and everything it starts ------------------------------
-set_env() {
+set_base_env() {  # before any grok run, including status and rollback; exports only
   export GROK_SANDBOX=off GROK_DISABLE_AUTOUPDATER=1 GROK_TELEMETRY_ENABLED=0
   export TMPDIR="${TMPDIR:-$PREFIX_DIR/tmp}"
   [ -f "$PREFIX_DIR/etc/tls/cert.pem" ] && export SSL_CERT_FILE="$PREFIX_DIR/etc/tls/cert.pem"
@@ -140,6 +138,9 @@ set_env() {
   # grok's glibc Node cannot preload bionic termux-exec; config.toml [env]
   # gives it back to the commands grok runs.
   unset LD_PRELOAD
+}
+
+set_proxy_env() {
   local np="${NO_PROXY:-${no_proxy:-}}"
   case ",$np," in *",127.0.0.1,"*) ;; *) np="${np:+$np,}$LOOPBACK" ;; esac
   export NO_PROXY="$np" no_proxy="$np"
@@ -161,107 +162,262 @@ check_wrapper() {
 
 # --- read-only status ----------------------------------------------------------
 termux_status() {
-  local d st pid port lp
+  local d f st lp binary
   echo "wrapper:  $WRAPPER ($(cmp -s "$T/grok-wrapper.bak" "$WRAPPER" && echo matches install || echo DIFFERS from install))"
   echo "on PATH:  $(type -ap grok 2>/dev/null | awk '!seen[$0]++' | paste -sd' ')"
   case ":$PATH:" in *":$GH/bin:"*) echo "WARNING:  $GH/bin is on PATH (unguarded grok)";; esac
-  echo "binary:   $(readlink -f "$BIN" 2>/dev/null || echo MISSING)"
+  binary=$(readlink -e -- "$BIN" 2>/dev/null)
+  if [ -z "$binary" ]; then
+    echo "binary:   MISSING"
+  elif [ -f "$binary" ] && [ -x "$binary" ]; then
+    echo "binary:   $binary"
+  else
+    echo "binary:   $binary (NOT executable)"
+  fi
   echo "loader:   $GLD -> $(readlink "$GLD" 2>/dev/null || echo MISSING)"
   if proxy_alive; then echo "proxy:    127.0.0.1:$PROXY_PORT (pid $(cut -d' ' -f1 "$T/proxy.pid"))"
   else echo "proxy:    not running (starts with the next grok)"; fi
-  for d in "$GH"/runtime/*/; do
-    [ -d "$d" ] || continue
-    for f in node/bin/node deno/bin/deno; do
-      [ -f "$d$f" ] || continue
-      if helper interp-patch.py --check "$d$f" "$GLD" >/dev/null 2>&1; then st=patched; else st="NOT patched"; fi
-      echo "runtime:  $(basename "$d") $f $st"
-    done
-  done
+  if [ -d "$GH/runtime" ]; then  # runtime dirs at any depth, as unpack may report
+    while IFS= read -r -d '' d; do
+      for f in node/bin/node deno/bin/deno; do
+        [ -f "$d/$f" ] || continue
+        if helper interp-patch.py --check "$d/$f" "$GLD" >/dev/null 2>&1; then st=patched; else st="NOT patched"; fi
+        echo "runtime:  ${d#"$GH/runtime/"} $f $st"
+      done
+    done < <(find -H "$GH/runtime" -mindepth 4 -type f \( -path '*/node/bin/node' -o -path '*/deno/bin/deno' \) \
+               -printf '%h\0' 10<&- | sed -z 's#/[^/]*/bin$##' | sort -zu)
+  fi
   lp=$("$PY" -I -c 'import tomllib,sys;print(tomllib.load(open(sys.argv[1],"rb")).get("env",{}).get("LD_PRELOAD",""))' "$GH/config.toml" 2>/dev/null)
   echo "tool LD_PRELOAD: ${lp:-unset} $([ -n "$lp" ] && { [ -f "$lp" ] && echo "(exists)" || echo "(MISSING)"; })"
   echo "grok processes:"
   ps -eo pid,args | grep -E '[a]gent-host|[x]ai-grok' | cut -c1-110 | sed 's/^/  /'
-  helper grok-seccomp-exec.py --selftest-uname
-  helper grok-seccomp-exec.py --selftest-landlock
-  [ -x "$BIN" ] && guarded --version
+  # grok is started only after both selftests pass.
+  helper grok-seccomp-exec.py --selftest-uname || { echo "grok not started: seccomp selftest failed"; return 1; }
+  helper grok-seccomp-exec.py --selftest-landlock || { echo "grok not started: Landlock selftest failed"; return 1; }
+  require_ready
+  guarded --version
 }
 
 # --- rollback / update ------------------------------------------------------------
-relink() {  # $1 = file name under downloads
-  ln -s "../downloads/$1" "$BIN.tmp.$$" && mv -Tf "$BIN.tmp.$$" "$BIN"
+relink_target() {
+  local tmp="$BIN.tmp.$$"
+  ln -s -- "$1" "$tmp" || return 1
+  mv -Tf -- "$tmp" "$BIN" && return 0
+  rm -f -- "$tmp"
+  return 1
+}
+
+relink() { relink_target "../downloads/$1"; }
+
+file_sha() {
+  local sum
+  [ -f "$1" ] && sum=$(sha256sum < "$1") || return 1
+  printf '%s\n' "${sum%% *}"
+}
+
+check_candidate() {  # prepare these exact bytes without touching the active link
+  local BIN="$1"
+  unpack_and_patch && guarded --version </dev/null >/dev/null
+}
+
+copy_verified() {  # source, temporary destination, expected digest
+  cp -- "$1" "$2" && chmod 755 -- "$2" && [ "$(file_sha "$2")" = "$3" ]
+}
+
+activate_download() (  # source, release basename, expected digest
+  local dst="$GH/downloads/$2" stage staged
+  if [[ ! -L "$dst" && -x "$dst" && "$(file_sha "$dst")" == "$3" ]]; then
+    check_candidate "$dst" && relink "$2"
+    return $?
+  fi
+
+  mkdir -p -- "$GH/downloads" || return 1
+  stage=$(mktemp -d -- "$GH/downloads/.rollback.XXXXXXXX") || return 1
+  staged="$stage/$2"
+  trap 'rm -f -- "$staged"; rmdir -- "$stage"' EXIT
+  copy_verified "$1" "$staged" "$3" && check_candidate "$staged" \
+    && mv -Tf -- "$staged" "$dst" && relink "$2"
+)
+
+pending_update() { [[ -e "$PENDING" || -L "$PENDING" ]]; }
+
+require_ready() {
+  pending_update && die "update recovery pending (try: grok --termux-rollback)"
+  [[ -f "$BIN" && -x "$BIN" ]] || die "missing or nonexecutable $BIN (try: grok --termux-rollback)"
+}
+
+save_pending() {  # previous basename, digest, resolved path
+  local tmp
+  tmp=$(mktemp -- "$PENDING.XXXXXXXX") || return 1
+  printf '%s\0' "$@" > "$tmp" && mv -Tf -- "$tmp" "$PENDING" && return 0
+  rm -f -- "$tmp"
+  return 1
+}
+
+recover_previous() {
+  local name sha original backup source candidate
+  {
+    IFS= read -r -d '' name && IFS= read -r -d '' sha && IFS= read -r -d '' original
+  } < "$PENDING" || return 1
+  [[ -n "$name" && "$name" != */* && "$name" != . && "$name" != .. ]] || return 1
+  [[ "$sha" =~ ^[0-9a-f]{64}$ && "$original" == /* ]] || return 1
+
+  backup="$T/rollback/$name"
+  source=$backup
+  [ "$(file_sha "$backup")" = "$sha" ] || source=$original
+  activate_download "$source" "$name" "$sha" && return 0
+
+  # A full or unwritable downloads directory need not strand an intact backup.
+  for candidate in "$original" "$backup"; do
+    if [[ -x "$candidate" && "$(file_sha "$candidate")" == "$sha" ]] \
+       && check_candidate "$candidate" && relink_target "$candidate"; then
+      say "restored $name from $candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+finish_recovery() {
+  recover_previous || die "cannot restore the previous binary; update recovery pending (try: grok --termux-rollback)"
+  rm -f -- "$PENDING" || die "cannot clear update recovery record"
 }
 
 termux_rollback() {
-  local cur cand name
+  local cur cand name sha
   ensure_gld
-  cur=$(readlink -f "$BIN" 2>/dev/null)
+  if pending_update; then
+    finish_recovery
+    guarded leader kill </dev/null >/dev/null 2>&1 || true
+    say "recovered the previous binary"
+    return 0
+  fi
+
+  cur=$(readlink -f -- "$BIN" 2>/dev/null)
   cand=$(for f in "$GH"/downloads/agent-host-*-linux-aarch64 "$T"/rollback/agent-host-*-linux-aarch64; do
-           [ -f "$f" ] && [ -x "$f" ] && [ "$(readlink -f "$f")" != "$cur" ] \
-             && [ "$(basename "$f")" != "$(basename "$cur")" ] && stat -c '%Y %n' "$f"
+           [ -f "$f" ] && [ -x "$f" ] && [ "$(readlink -f -- "$f")" != "$cur" ] \
+             && [ "${f##*/}" != "${cur##*/}" ] && stat -c '%Y %n' -- "$f"
          done | sort -rn | head -n 1 | cut -d' ' -f2-)
   [ -n "$cand" ] || die "no other version in $GH/downloads or $T/rollback"
-  name=$(basename "$cand")
-  [ -f "$GH/downloads/$name" ] || cp -p "$cand" "$GH/downloads/$name" || die "cannot restore $name"
-  relink "$name" || die "cannot switch $BIN"
+  name=${cand##*/}
+  sha=$(file_sha "$cand") && activate_download "$cand" "$name" "$sha" \
+    || die "could not validate and activate $name; active link unchanged"
   guarded leader kill </dev/null >/dev/null 2>&1 || true
-  unpack_and_patch || die "runtime of $name could not be prepared"
-  guarded --version || die "$name does not run"
   say "switched to $name"
 }
 
+prepare() {
+  ensure_gld
+  unpack_and_patch || die "the grok runtime could not be prepared"
+  ensure_proxy
+  set_proxy_env
+}
+
 termux_update() {
-  local cur cursha new newsha urc diag
-  cur=$(readlink -f "$BIN" 2>/dev/null)
-  [ -n "$cur" ] && [ -f "$cur" ] || die "$BIN does not point at an existing binary"
-  cursha=$(sha256sum "$cur" | cut -d' ' -f1)
-  mkdir -p "$T/rollback"
-  [ -f "$T/rollback/$(basename "$cur")" ] || cp -p "$cur" "$T/rollback/$(basename "$cur")"
-  ls -t "$T"/rollback/agent-host-* 2>/dev/null | tail -n +3 | xargs -r rm -f
+  local cur cursha curname bak tmp entry kept=0
+  local downloads new newsha urc diag restored
+  local -A existed=()
+  require_ready
+  prepare
+
+  cur=$(readlink -e -- "$BIN") && cursha=$(file_sha "$cur") \
+    || die "cannot verify the current binary at $BIN"
+  curname=${cur##*/}
+  bak="$T/rollback/$curname"
+  mkdir -p -- "$T/rollback" || die "cannot create $T/rollback"
+  if [[ ! -L "$bak" && -x "$bak" && "$(file_sha "$bak")" == "$cursha" ]]; then
+    touch -- "$bak" || die "cannot refresh $bak"
+  else
+    tmp=$(mktemp -- "$bak.XXXXXXXX") || die "cannot stage $bak"
+    if ! { copy_verified "$cur" "$tmp" "$cursha" && mv -Tf -- "$tmp" "$bak"; }; then
+      rm -f -- "$tmp"
+      die "cannot back up $curname to $T/rollback"
+    fi
+  fi
+  # Copies left by an interrupted backup are stale: this update holds the lock.
+  find "$T/rollback" -maxdepth 1 -type f -name 'agent-host-*-linux-aarch64.????????' -delete 10<&-
+  while IFS= read -r -d '' entry; do
+    entry=${entry#* }
+    [ "$entry" = "$bak" ] && continue
+    if [ "$kept" -eq 0 ]; then kept=1; else rm -f -- "$entry"; fi
+  done < <(find "$T/rollback" -maxdepth 1 -type f -name 'agent-host-*-linux-aarch64' -printf '%T@ %p\0' 10<&- | sort -zrn)
+
+  downloads=$(readlink -f -- "$GH/downloads")
+  for entry in "$GH"/downloads/* "$GH"/downloads/.[!.]* "$GH"/downloads/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] && existed["${entry##*/}"]=1
+  done
+  save_pending "$curname" "$cursha" "$cur" || die "cannot record the pending update"
+
   diag="$T/update.err"
   # An explicit update is not an automatic one: lift the auto-update switch for this call.
-  GROK_DISABLE_AUTOUPDATER= guarded update "$@" 2>"$diag"
+  # The subshell keeps the lock (fd 10) until the updater exits, even if this wrapper
+  # alone is killed; the updater itself still gets fd 10 closed by guarded. trap ':'
+  # (not '') leaves the updater default signal handling, so Ctrl-C still stops it.
+  (
+    trap ':' INT TERM HUP
+    GROK_DISABLE_AUTOUPDATER= guarded update "$@" 2>"$diag"
+    rc=$?
+    exit "$rc"
+  )
   urc=$?
   check_wrapper   # always, whatever the update did
-  new=$(readlink -f "$BIN" 2>/dev/null)
-  newsha=$([ -f "$new" ] && sha256sum "$new" | cut -d' ' -f1)
-  if [ "$new" = "$cur" ] && [ "$newsha" = "$cursha" ]; then
-    [ $urc -eq 0 ] || cat "$diag" >&2
-    return $urc
+  new=$(readlink -e -- "$BIN" 2>/dev/null)
+  newsha=$(file_sha "$new")
+  if [[ "$new" == "$cur" && "$newsha" == "$cursha" && -x "$new" ]]; then
+    rm -f -- "$PENDING" || die "cannot clear update recovery record"
+    [ "$urc" -eq 0 ] || cat "$diag" >&2
+    return "$urc"
   fi
   guarded leader kill </dev/null >/dev/null 2>&1 || true
-  if unpack_and_patch 2>>"$diag" && guarded agent-host warm </dev/null >/dev/null 2>>"$diag" \
-     && guarded --version </dev/null >/dev/null 2>>"$diag"; then
-    say "updated to $(basename "$new"); previous kept in $T/rollback"
+  if [ -n "$newsha" ] && unpack_and_patch 2>>"$diag" \
+     && guarded agent-host warm </dev/null >/dev/null 2>>"$diag" \
+     && guarded --version </dev/null >/dev/null 2>>"$diag" \
+     && [ "$(readlink -e -- "$BIN")" = "$new" ] && [ "$(file_sha "$new")" = "$newsha" ]; then
+    rm -f -- "$PENDING" || die "cannot clear update recovery record"
+    say "updated to ${new##*/}; previous kept in $T/rollback"
     return 0
   fi
-  say "the new version failed its checks; restoring $(basename "$cur")"
-  rm -f "$(stamp_for)"
-  if [ "$new" != "$cur" ] || [ "$newsha" != "$cursha" ]; then
-    [ "$(sha256sum "$GH/downloads/$(basename "$cur")" 2>/dev/null | cut -d' ' -f1)" = "$cursha" ] \
-      || cp -p "$T/rollback/$(basename "$cur")" "$GH/downloads/$(basename "$cur")"
-    relink "$(basename "$cur")"
-  fi
+
+  say "the new version failed its checks; restoring $curname"
+  guarded leader kill </dev/null >/dev/null 2>&1 || true
   cat "$diag" >&2
-  unpack_and_patch || true
+  finish_recovery
+
+  restored=$(readlink -e -- "$BIN")
+  if [[ -n "$newsha" && "$new" != "$restored" && "$new" != "$cur" && -n "$downloads" \
+        && "${new%/*}" == "$downloads" && -z "${existed["${new##*/}"]+present}" \
+        && "$(file_sha "$new")" == "$newsha" ]]; then
+    rm -f -- "$new" || say "could not remove rejected download $new"
+  fi
   return 1
 }
 
 # --- main -----------------------------------------------------------------------
+lock_install() {  # $1 = -x or -s
+  flock -n "$1" 10 && return 0
+  say "waiting for another grok operation to finish..."
+  flock "$1" 10 || die "cannot lock $T"
+}
+
+set_base_env
+exec 10<"$T" || die "cannot open $T for locking"
 case "${1:-}" in
-  --termux-status) termux_status; exit $? ;;
-  --termux-rollback) termux_rollback; exit $? ;;
+  --termux-update)
+    lock_install -x
+    shift
+    termux_update "$@"
+    exit $? ;;
+  --termux-rollback)
+    lock_install -x
+    termux_rollback
+    exit $? ;;
 esac
-
-[ -x "$BIN" ] || die "missing $BIN (try: grok --termux-rollback)"
-ensure_gld
-unpack_and_patch || die "the grok runtime could not be prepared"
-ensure_proxy
-set_env
-
-if [ "${1:-}" = "--termux-update" ]; then
-  shift
-  termux_update "$@"
+lock_install -s
+if [ "${1:-}" = "--termux-status" ]; then
+  termux_status
   exit $?
 fi
 
-exec "$PY" -I -B "$T/grok-seccomp-exec.py" --argv0 grok -- "$BIN" "$@"
+require_ready
+prepare
+exec "$PY" -I -B "$T/grok-seccomp-exec.py" --argv0 grok --exec-lock-fd 10 -- "$BIN" "$@"

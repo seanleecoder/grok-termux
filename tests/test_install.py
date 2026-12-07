@@ -1,5 +1,9 @@
 import importlib.util
+import math
 import os
+import subprocess
+import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -60,6 +64,46 @@ class EditConfigTest(unittest.TestCase):
     def test_empty_config(self):
         new, _ = inst.edit_config("")
         self.assertIs(tomllib.loads(new)["cli"]["auto_update"], False)
+
+    def test_nan_values_do_not_prevent_safe_insertions(self):
+        text = 'scalar = +nan\n[nested]\nvalues = [-nan, { inner = nan }]\nlabel = """one\u2028two"""\n'
+        new, notes = inst.edit_config(text)
+        doc = tomllib.loads(new)
+        self.assertTrue(math.isnan(doc["scalar"]))
+        self.assertTrue(math.isnan(doc["nested"]["values"][0]))
+        self.assertTrue(math.isnan(doc["nested"]["values"][1]["inner"]))
+        self.assertEqual(doc["nested"]["label"], "one\u2028two")
+        self.assertIs(doc["cli"]["auto_update"], False)
+        self.assertEqual(len([note for note in notes if note.startswith("added")]), 5)
+        self.assertEqual(inst.edit_config(new), (new, []))
+
+    def test_header_variants_dotted_inline_and_multiline(self):
+        new, _ = inst.edit_config('[ env ] # mine\nFOO = "1"\n')
+        doc = tomllib.loads(new)
+        self.assertEqual(doc["env"]["FOO"], "1")
+        self.assertEqual(doc["env"]["LD_PRELOAD"], inst.TERMUX_EXEC)
+        self.assertEqual([l for l in new.splitlines() if l.lstrip().startswith("[") and "env" in l],
+                         ["[ env ] # mine"])   # added under the existing header
+        text = 'note = """\n[env]\n"""\n'
+        new, _ = inst.edit_config(text)
+        doc = tomllib.loads(new)
+        self.assertEqual(doc["note"], "[env]\n")
+        self.assertEqual(doc["env"]["LD_PRELOAD"], inst.TERMUX_EXEC)
+        for text in ('env.FOO = "bar"\n', 'env = { FOO = "bar" }\n'):
+            new, notes = inst.edit_config(text)
+            doc = tomllib.loads(new)
+            self.assertEqual(doc["env"], {"FOO": "bar"}, text)
+            self.assertIs(doc["cli"]["auto_update"], False, text)
+            self.assertTrue(any("by hand" in n for n in notes), notes)
+
+    def test_missing_home_value_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as home:
+            p = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "..", "install.py"), "--home"],
+                               env=dict(os.environ, HOME=home, GROK_TERMUX_GLD=os.path.join(home, "gld")),
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 1)
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertEqual(os.listdir(home), [])
 
 
 if __name__ == "__main__":

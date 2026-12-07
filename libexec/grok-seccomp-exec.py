@@ -7,7 +7,7 @@ ENOSYS for any non-AArch64 syscall ABI. It fails closed: nothing is executed
 unless no_new_privs and the filter are confirmed active.
 
 Usage:
-  grok-seccomp-exec.py [--argv0 NAME] -- PROGRAM [ARGS...]
+  grok-seccomp-exec.py [--argv0 NAME] [--exec-lock-fd FD] -- PROGRAM [ARGS...]
   grok-seccomp-exec.py --selftest-uname      # proves the BPF builder on uname
   grok-seccomp-exec.py --selftest-landlock   # read-only ABI version query only
 """
@@ -151,8 +151,19 @@ def main():
     argv0 = None
     if a[:1] == ["--argv0"] and len(a) >= 2:
         argv0, a = a[1], a[2:]
+    if a[:1] == ["--exec-lock-fd"] and len(a) >= 2:
+        # Keep the wrapper's shared installation lock until the kernel opens
+        # PROGRAM, then release it on exec rather than holding it in grok.
+        try:
+            fd = int(a[1])
+            if fd < 3:
+                raise ValueError("expected a descriptor above stderr")
+            os.set_inheritable(fd, False)
+        except (ValueError, OverflowError, OSError):
+            die("invalid exec lock descriptor")
+        a = a[2:]
     if a[:1] != ["--"] or len(a) < 2:
-        die("usage: grok-seccomp-exec.py [--argv0 NAME] -- PROGRAM [ARGS...]")
+        die("usage: grok-seccomp-exec.py [--argv0 NAME] [--exec-lock-fd FD] -- PROGRAM [ARGS...]")
     run(argv0, a[1:])
 
 

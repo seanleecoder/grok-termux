@@ -68,7 +68,10 @@ is needed.
 
 - Not supported by x.ai; an update can break it (`--termux-update` checks and
   rolls back). Runtime patching relies on grok's unpack check being size and
-  mtime; a hash check upstream would defeat it.
+  mtime; a hash check upstream would defeat it. It also relies on
+  `grok local-admission unpack` printing the runtime directory (2.0.13 does);
+  if a release stops, starts fail with "unpack did not report a runtime
+  directory" and `grok --termux-rollback` returns to the previous version.
 - grok's own sandbox is off; Landlock is blocked, not emulated. Commands grok
   runs have your full Termux permissions.
 - MCP servers, hooks and language servers start with grok's whole

@@ -80,6 +80,12 @@ class InterpPatchTest(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("out of bounds", err)
 
+    def test_missing_expect_value_exits_cleanly(self):
+        rc, _, err = run(self.elf, NEW, "--expect")
+        self.assertEqual(rc, 1)
+        self.assertIn("usage", err)
+        self.assertNotIn("Traceback", err)
+
     def test_scan_lists_other_glibc_programs(self):
         rt = os.path.join(self.dir, "rt")
         for rel in ("node/bin/node", "deno/bin/deno", "cursor-worker/cursorsandbox", "extra/bin/tool"):

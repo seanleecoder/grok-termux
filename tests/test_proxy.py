@@ -1,11 +1,13 @@
 import asyncio
 import importlib.util
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROXY = os.path.join(HERE, "..", "libexec", "grok-dns-proxy.py")
@@ -38,6 +40,7 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.saved = (gp.ALLOW_IP, set(gp.ALLOWED_PORTS), gp.IDLE_TIMEOUT, gp.POLL)
         self.mode = "echo"
+        self.upstream_gone = asyncio.Event()
         self.upstream = await asyncio.start_server(self.serve_upstream, "127.0.0.1", 0)
         self.up_port = self.upstream.sockets[0].getsockname()[1]
         ready = asyncio.get_running_loop().create_future()
@@ -71,6 +74,13 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.3)
             elif self.mode == "silent":
                 await asyncio.sleep(10)
+            elif self.mode == "flood":       # write until the proxy drops the connection
+                try:
+                    while True:
+                        w.write(b"x" * 65536)
+                        await w.drain()
+                except (ConnectionError, OSError):
+                    self.upstream_gone.set()
         finally:
             w.close()
 
@@ -80,9 +90,13 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
 
     async def connect(self, target):
         r, w = await asyncio.open_connection("127.0.0.1", self.port)
-        w.write(b"CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target.encode(), target.encode()))
-        await w.drain()
-        return r, w, await read_status(r)
+        try:
+            w.write(b"CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target.encode(), target.encode()))
+            await w.drain()
+            return r, w, await read_status(r)
+        except BaseException:
+            w.close()
+            raise
 
     async def test_refuses_non_connect(self):
         r, w = await asyncio.open_connection("127.0.0.1", self.port)
@@ -136,7 +150,186 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         w.close()
 
 
+    async def test_stalled_reader_after_half_close_is_closed(self):
+        self.allow_local()
+        gp.IDLE_TIMEOUT, gp.POLL = 0.5, 0.1
+        self.mode = "flood"
+        r, w, status = await self.connect("127.0.0.1:%d" % self.up_port)
+        self.assertIn("200", status)
+        w.write_eof()                    # client half-closes and never reads again
+        await asyncio.wait_for(self.upstream_gone.wait(), 10)
+        w.close()
+
+    async def test_reverse_progress_keeps_a_blocked_drain_alive(self):
+        gp.IDLE_TIMEOUT, gp.POLL = 0.25, 0.02
+        entered = asyncio.Event()
+        released = asyncio.Event()
+
+        async def stalled():
+            entered.set()
+            await released.wait()
+
+        outgoing = Mock(drain=AsyncMock(side_effect=stalled), can_write_eof=Mock(return_value=False))
+        incoming = Mock(drain=AsyncMock(), can_write_eof=Mock(return_value=False))
+        source = asyncio.StreamReader()
+        reverse = asyncio.StreamReader()
+        last = [time.monotonic()]
+        source.feed_data(b"blocked")
+        source.feed_eof()
+        tasks = [asyncio.create_task(gp.pump(source, outgoing, last)),
+                 asyncio.create_task(gp.pump(reverse, incoming, last))]
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            for _ in range(12):
+                reverse.feed_data(b"progress")
+                await asyncio.sleep(0.03)
+            self.assertFalse(tasks[0].done())
+            self.assertGreater(incoming.drain.await_count, 1)
+            released.set()
+            reverse.feed_eof()
+            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_silent_connections_and_slot_limit(self):
+        self.allow_local()
+        saved = gp.MAX_TUNNELS, gp.SLOT_WAIT_TIMEOUT
+        gp.MAX_TUNNELS = 2
+        gp.SLOT_WAIT_TIMEOUT = 0.15
+        ready = asyncio.get_running_loop().create_future()
+        task = asyncio.ensure_future(gp.serve(0, ready=ready.set_result))
+        writers = []
+        try:
+            port = await asyncio.wait_for(ready, 5)
+            for _ in range(3):           # connected, no request yet
+                writers.append((await asyncio.open_connection("127.0.0.1", port))[1])
+            target = b"127.0.0.1:%d" % self.up_port
+            statuses = []
+            for _ in range(3):
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                writers.append(w)
+                w.write(b"CONNECT " + target + b" HTTP/1.1\r\n\r\n")
+                await w.drain()
+                statuses.append(await read_status(r))
+            self.assertIn("200", statuses[0])
+            self.assertIn("200", statuses[1])
+            self.assertIn("503", statuses[2])
+        finally:
+            gp.MAX_TUNNELS, gp.SLOT_WAIT_TIMEOUT = saved
+            for w in writers:
+                w.close()
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+    async def test_userinfo_target_is_refused_before_logging(self):
+        self.allow_local()
+        fd, log_path = tempfile.mkstemp()
+        os.close(fd)
+        target = f"dummy-user:dummy-pass@127.0.0.1:{self.up_port}"   # placeholders, not credentials
+        writers = []
+        try:
+            with patch.multiple(gp, LOG_PATH=log_path, MAX_TUNNELS=1, SLOT_WAIT_TIMEOUT=0.1):
+                _, writer, status = await self.connect(target)   # idle proxy
+                writers.append(writer)
+                self.assertIn("403", status)
+                ready = asyncio.get_running_loop().create_future()
+                proxy = asyncio.create_task(gp.serve(0, ready=ready.set_result))
+                try:
+                    self.port = await asyncio.wait_for(ready, 5)
+                    _, held, status = await self.connect(f"127.0.0.1:{self.up_port}")
+                    writers.append(held)
+                    self.assertIn("200", status)
+                    _, writer, status = await self.connect(target)   # every slot taken
+                    writers.append(writer)
+                    self.assertIn("403", status)
+                finally:
+                    proxy.cancel()
+                    await asyncio.gather(proxy, return_exceptions=True)
+            text = read(log_path)
+            self.assertNotIn("dummy-user", text)
+            self.assertNotIn("dummy-pass", text)
+        finally:
+            for writer in writers:
+                writer.close()
+            os.unlink(log_path)
+
+    async def test_burst_waits_for_a_slot_and_caps_the_queue(self):
+        self.allow_local()
+        with patch.multiple(gp, MAX_TUNNELS=1, MAX_SLOT_WAITERS=1):
+            slots = gp.TunnelSlots()
+            ready = asyncio.get_running_loop().create_future()
+            with patch.object(gp, "TunnelSlots", return_value=slots):
+                proxy = asyncio.create_task(gp.serve(0, ready=ready.set_result))
+                self.port = await asyncio.wait_for(ready, 5)
+            target = f"127.0.0.1:{self.up_port}"
+            writers = []
+            waiting = None
+
+            async def wait_for_queue():
+                while slots.waiters != 1:
+                    await asyncio.sleep(0.01)
+
+            try:
+                _, first, status = await self.connect(target)
+                writers.append(first)
+                self.assertIn("200", status)
+                waiting = asyncio.create_task(self.connect(target))
+                await asyncio.wait_for(wait_for_queue(), 1)
+                _, overflow, status = await self.connect(target)
+                writers.append(overflow)
+                self.assertIn("503", status)
+                first.write_eof()
+                _, admitted, status = await waiting
+                writers.append(admitted)
+                self.assertIn("200", status)
+
+                waiting = asyncio.create_task(self.connect(target))
+                await asyncio.wait_for(wait_for_queue(), 1)
+                proxy.cancel()
+                await asyncio.gather(proxy, return_exceptions=True)
+                with self.assertRaises((asyncio.IncompleteReadError, ConnectionError)):
+                    await waiting
+                self.assertEqual(slots.waiters, 0)
+                self.assertFalse(slots.sem.locked())
+            finally:
+                for writer in writers:
+                    writer.close()
+                proxy.cancel()
+                if waiting is not None:
+                    waiting.cancel()
+                    await asyncio.gather(waiting, return_exceptions=True)
+                await asyncio.gather(proxy, return_exceptions=True)
+
+
 class ProcessTest(unittest.TestCase):
+    def test_sigterm_stops_with_open_connection(self):
+        d = tempfile.mkdtemp()
+        pidfile = os.path.join(d, "proxy.pid")
+        p = subprocess.Popen([sys.executable, "-I", "-B", PROXY, "--port", "0", "--pidfile", pidfile])
+        s = None
+        try:
+            for _ in range(50):
+                if os.path.exists(pidfile):
+                    break
+                time.sleep(0.1)
+            port = int(read(pidfile).split()[1])
+            s = socket.create_connection(("127.0.0.1", port))   # held open, no request
+            time.sleep(0.3)
+            p.terminate()
+            p.wait(5)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            if s:
+                s.close()
+        self.assertFalse(os.path.exists(pidfile))
+
     def test_pidfile_written_and_removed_on_sigterm(self):
         d = tempfile.mkdtemp()
         pidfile, logf = os.path.join(d, "proxy.pid"), os.path.join(d, "proxy.log")

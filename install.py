@@ -9,7 +9,10 @@ libexec helpers to ~/.grok/termux/, adds the keys below to ~/.grok/config.toml
 where missing (grok's own keys are left alone), and enforces 0700 on ~/.grok
 and ~/.grok/termux. It does not download or install the grok binary itself.
 """
+import copy
+import math
 import os
+import re
 import shutil
 import stat
 import sys
@@ -46,15 +49,51 @@ def atomic_copy(src, dst, mode):
     os.replace(tmp, dst)
 
 
+def header_re(table):
+    """A [table] header line, also [ table ], ["table"] or with a trailing comment."""
+    names = "|".join(re.escape(q % table) for q in ("%s", '"%s"', "'%s'"))
+    return re.compile(r"^\s*\[\s*(?:%s)\s*\]\s*(?:#.*)?$" % names)
+
+
+def candidates(lines, table, entry):
+    """Places to add entry: under each matching header line, then a new table at the end."""
+    pat = header_re(table)
+    for i, line in enumerate(lines):
+        if pat.match(line):
+            yield lines[:i + 1] + entry + lines[i + 1:]
+    tail = list(lines)
+    if tail and tail[-1].strip():
+        tail.append("")
+    yield tail + ["[%s]" % table] + entry
+
+
+def toml_equal(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, float) and math.isnan(left):
+        return math.isnan(right)
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(toml_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(toml_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def edit_config(text):
-    """Return (new_text, notes). Inserts missing keys; never rewrites existing ones."""
+    """Return (new_text, notes). Inserts missing keys; never rewrites existing ones.
+
+    Each insertion is kept only if the result parses to the previous document plus
+    exactly that key (so it cannot land in a multiline string or redefine a table);
+    a key that cannot be added that way is reported for adding by hand.
+    Raises tomllib.TOMLDecodeError if text itself is not valid TOML."""
     doc = tomllib.loads(text) if text.strip() else {}
-    lines = text.splitlines()
+    # Unicode line separators inside TOML strings are data.
+    lines = text.removesuffix("\n").split("\n") if text else []
     notes = []
     for table, key, value_text, value, comment in WANTED:
         tbl = doc.get(table)
         if isinstance(tbl, dict) and key in tbl:
-            if tbl[key] != value:
+            if not toml_equal(tbl[key], value):
                 if isinstance(value, list) and isinstance(tbl[key], list):
                     missing = [v for v in value if v not in tbl[key]]
                     if missing:
@@ -65,15 +104,22 @@ def edit_config(text):
         entry = ["%s = %s" % (key, value_text)]
         if "# " + comment not in (l.strip() for l in lines):
             entry.insert(0, "# " + comment)
-        header = "[%s]" % table
-        idx = next((i for i, l in enumerate(lines) if l.strip() == header), None)
-        if idx is None:
-            if lines and lines[-1].strip():
-                lines.append("")
-            lines += [header] + entry
+        want = None
+        if tbl is None or isinstance(tbl, dict):
+            want = copy.deepcopy(doc)
+            want.setdefault(table, {})[key] = value
+        for cand in (candidates(lines, table, entry) if want is not None else ()):
+            try:
+                got = tomllib.loads("\n".join(cand) + "\n")
+            except tomllib.TOMLDecodeError:
+                continue
+            if toml_equal(got, want):
+                lines, doc = cand, got
+                notes.append("added [%s] %s" % (table, key))
+                break
         else:
-            lines[idx + 1:idx + 1] = entry
-        notes.append("added [%s] %s" % (table, key))
+            notes.append("[%s] %s could not be added safely: add `%s = %s` to [%s] by hand"
+                         % (table, key, key, value_text, table))
     new = "\n".join(lines) + "\n"
     tomllib.loads(new)  # must still parse
     return new, notes
@@ -85,7 +131,9 @@ def main(argv):
     it = iter(argv)
     for a in it:
         if a == "--home":
-            home = next(it)
+            home = next(it, None)
+            if home is None:
+                sys.exit(__doc__)
         elif a == "--dry-run":
             dry = True
         else:
@@ -96,7 +144,10 @@ def main(argv):
     cfg = os.path.join(gh, "config.toml")
 
     text = open(cfg).read() if os.path.exists(cfg) else ""
-    new, notes = edit_config(text)
+    try:
+        new, notes = edit_config(text)
+    except tomllib.TOMLDecodeError as e:
+        sys.exit("install: %s is not valid TOML (%s); fix it first, nothing was installed" % (cfg, e))
     for n in notes:
         say(n)
     if dry:

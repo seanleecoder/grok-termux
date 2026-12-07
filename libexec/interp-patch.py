@@ -120,6 +120,9 @@ def main(argv):
         old = GLIBC_INTERP
         if "--expect" in argv:
             i = argv.index("--expect")
+            if i + 1 >= len(argv):
+                err("usage: interp-patch.py FILE NEW_INTERP [--expect OLD] | --check FILE NEW | --scan DIR")
+                return 1
             old = argv[i + 1]
             argv = argv[:i] + argv[i + 2:]
         if len(argv) != 2:

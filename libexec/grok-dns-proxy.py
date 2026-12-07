@@ -13,6 +13,7 @@ usage: grok-dns-proxy.py --port N [--pidfile FILE] [--log FILE]
   "PID PORT" (atomically).
 """
 import asyncio
+from contextlib import asynccontextmanager
 import ipaddress
 import os
 import signal
@@ -26,6 +27,8 @@ POLL = 30.0               # read poll interval used to check the idle time
 HEADER_TIMEOUT = 30.0
 CONNECT_TIMEOUT = 30.0
 MAX_TUNNELS = 128
+MAX_SLOT_WAITERS = 128
+SLOT_WAIT_TIMEOUT = 2.0
 LOG_CAP = 256 * 1024
 
 LOG_PATH = None
@@ -57,10 +60,23 @@ def is_global_ip(ip):
 ALLOW_IP = is_global_ip   # tests may replace this
 
 
-async def close_writer(w):
+def abort(w):
+    try:
+        w.transport.abort()
+    except Exception:
+        pass
+
+
+async def close_writer(w, now=False):
+    """Close w; abort it (no flush to a stalled peer) when asked or when closing hangs."""
+    if now:
+        abort(w)
+        return
     try:
         w.close()
         await asyncio.wait_for(w.wait_closed(), 5)
+    except asyncio.TimeoutError:
+        abort(w)
     except Exception:
         pass
 
@@ -68,7 +84,7 @@ async def close_writer(w):
 async def respond_and_close(w, status):
     try:
         w.write(("HTTP/1.1 %s\r\nConnection: close\r\n\r\n" % status).encode())
-        await w.drain()
+        await asyncio.wait_for(w.drain(), HEADER_TIMEOUT)
     except Exception:
         pass
     await close_writer(w)
@@ -76,6 +92,22 @@ async def respond_and_close(w, status):
 
 class Idle(Exception):
     pass
+
+
+async def drain(writer, last):
+    task = asyncio.create_task(writer.drain())
+    try:
+        while True:
+            done, _ = await asyncio.wait((task,), timeout=POLL)
+            if done:
+                task.result()
+                return
+            if time.monotonic() - last[0] > IDLE_TIMEOUT:
+                raise Idle()
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def pump(reader, writer, last):
@@ -91,7 +123,7 @@ async def pump(reader, writer, last):
                 writer.write_eof()
             return
         writer.write(data)
-        await writer.drain()
+        await drain(writer, last)
         last[0] = time.monotonic()
 
 
@@ -99,17 +131,20 @@ async def tunnel(creader, cwriter, ureader, uwriter):
     last = [time.monotonic()]
     tasks = [asyncio.ensure_future(pump(creader, uwriter, last)),
              asyncio.ensure_future(pump(ureader, cwriter, last))]
-    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-    for t in pending:
-        if any(d.exception() is not None for d in done if not d.cancelled()):
+    failed = True  # also when this task is cancelled (shutdown)
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        if pending:  # FIRST_EXCEPTION returned early: one direction failed
+            for t in pending:
+                t.cancel()
+            await asyncio.wait(pending)
+        failed = any(t.cancelled() or t.exception() is not None for t in tasks)
+    finally:
+        for t in tasks:
             t.cancel()
-    if pending:
-        await asyncio.wait(pending)
-    for t in tasks:
-        if not t.cancelled():
-            t.exception()  # mark retrieved
-    await close_writer(uwriter)
-    await close_writer(cwriter)
+        await asyncio.gather(*tasks, return_exceptions=True)  # also marks exceptions retrieved
+        await close_writer(uwriter, now=failed)
+        await close_writer(cwriter, now=failed)
 
 
 async def resolve(host, port):
@@ -123,8 +158,36 @@ async def resolve(host, port):
     return seen
 
 
-async def handle(creader, cwriter, sem):
-    async with sem:
+class TunnelSlots:
+    def __init__(self):
+        self.sem = asyncio.Semaphore(MAX_TUNNELS)
+        self.waiters = 0
+
+    @asynccontextmanager
+    async def acquire(self):
+        if self.sem.locked() and self.waiters >= MAX_SLOT_WAITERS:
+            yield False
+            return
+        acquired = False
+        try:
+            self.waiters += 1
+            try:
+                async with asyncio.timeout(SLOT_WAIT_TIMEOUT):
+                    await self.sem.acquire()
+                    acquired = True
+            except TimeoutError:
+                pass
+            finally:
+                self.waiters -= 1
+            yield acquired
+        finally:
+            if acquired:
+                self.sem.release()
+
+
+async def handle(creader, cwriter, slots):
+    upstream = None
+    try:
         try:
             head = await asyncio.wait_for(creader.readuntil(b"\r\n\r\n"), HEADER_TIMEOUT)
         except Exception:
@@ -140,38 +203,48 @@ async def handle(creader, cwriter, sem):
             port = int(port_s)
         except ValueError:
             port = -1
-        if not host or port not in ALLOWED_PORTS:
+        # authority-form has no userinfo; refuse it before anything can log it.
+        if not host or "@" in host or port not in ALLOWED_PORTS:
             await respond_and_close(cwriter, "403 Forbidden")
             return
-        try:
-            addrs = await asyncio.wait_for(resolve(host, port), CONNECT_TIMEOUT)
-        except Exception as e:
-            log("resolve %s failed: %s" % (host, type(e).__name__))
-            await respond_and_close(cwriter, "502 Bad Gateway")
-            return
-        allowed = [a for a in addrs if ALLOW_IP(a)]
-        if not allowed:
-            log("refused %s:%d (no public address)" % (host, port))
-            await respond_and_close(cwriter, "403 Forbidden")
-            return
-        upstream = None
-        for ip in allowed:
+        # Incomplete and invalid requests never enter the bounded wait queue.
+        async with slots.acquire() as acquired:
+            if not acquired:
+                log("refused %s:%d (all %d tunnels in use)" % (host, port, MAX_TUNNELS))
+                await respond_and_close(cwriter, "503 Service Unavailable")
+                return
             try:
-                upstream = await asyncio.wait_for(asyncio.open_connection(ip, port), CONNECT_TIMEOUT)
-                break
+                addrs = await asyncio.wait_for(resolve(host, port), CONNECT_TIMEOUT)
             except Exception as e:
-                log("connect %s:%d via %s failed: %s" % (host, port, ip, type(e).__name__))
-        if upstream is None:
-            await respond_and_close(cwriter, "502 Bad Gateway")
-            return
-        try:
-            cwriter.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            await cwriter.drain()
-        except Exception:
-            await close_writer(upstream[1])
-            await close_writer(cwriter)
-            return
-        await tunnel(creader, cwriter, upstream[0], upstream[1])
+                log("resolve %s failed: %s" % (host, type(e).__name__))
+                await respond_and_close(cwriter, "502 Bad Gateway")
+                return
+            allowed = [a for a in addrs if ALLOW_IP(a)]
+            if not allowed:
+                log("refused %s:%d (no public address)" % (host, port))
+                await respond_and_close(cwriter, "403 Forbidden")
+                return
+            for ip in allowed:
+                try:
+                    upstream = await asyncio.wait_for(asyncio.open_connection(ip, port), CONNECT_TIMEOUT)
+                    break
+                except Exception as e:
+                    log("connect %s:%d via %s failed: %s" % (host, port, ip, type(e).__name__))
+            if upstream is None:
+                await respond_and_close(cwriter, "502 Bad Gateway")
+                return
+            try:
+                cwriter.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await asyncio.wait_for(cwriter.drain(), HEADER_TIMEOUT)
+            except Exception:
+                await close_writer(upstream[1], now=True)
+                await close_writer(cwriter, now=True)
+                return
+            await tunnel(creader, cwriter, upstream[0], upstream[1])
+    finally:  # cancelled (shutdown) or failed midway: drop what is still open
+        for w in ([cwriter] + ([upstream[1]] if upstream else [])):
+            if not w.is_closing():
+                abort(w)
 
 
 def write_pidfile(path, port):
@@ -192,8 +265,18 @@ def remove_own_pidfile(path):
 
 
 async def serve(port, pidfile=None, ready=None):
-    sem = asyncio.Semaphore(MAX_TUNNELS)
-    server = await asyncio.start_server(lambda r, w: handle(r, w, sem), "127.0.0.1", port)
+    slots = TunnelSlots()
+    active = set()
+
+    async def on_connect(r, w):
+        task = asyncio.current_task()
+        active.add(task)
+        try:
+            await handle(r, w, slots)
+        finally:
+            active.discard(task)
+
+    server = await asyncio.start_server(on_connect, "127.0.0.1", port)
     bound = server.sockets[0].getsockname()[1]
     if pidfile:
         write_pidfile(pidfile, bound)
@@ -208,9 +291,20 @@ async def serve(port, pidfile=None, ready=None):
             pass
     log("listening on 127.0.0.1:%d" % bound)
     try:
-        async with server:
-            await stop.wait()
+        await stop.wait()
     finally:
+        # Python 3.12+ wait_closed() waits for every client: end them first.
+        server.close()
+        if hasattr(server, "abort_clients"):
+            server.abort_clients()
+        tasks = list(active)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(server.wait_closed(), 5)
+        except Exception:
+            pass
         if pidfile:
             remove_own_pidfile(pidfile)
         log("stopped")
