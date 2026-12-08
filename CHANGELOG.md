@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The proxy refused IPv4-mapped loopback and LAN addresses but not their
+  well-known-prefix NAT64 forms (`64:ff9b::7f00:1`, `64:ff9b::c0a8:101`), which
+  Python counts as global. NAT64 addresses are now judged by the IPv4 address
+  they carry.
+
 ## [0.1.0] - 2026-12-07
 
 First public release. Tested with grok 2.0.13 on a Samsung Galaxy SM-S942B
