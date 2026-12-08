@@ -5,7 +5,8 @@ grok's static front end cannot resolve names on Android (no /etc/resolv.conf);
 Termux's Python resolves through Android's resolver. The proxy:
 - listens on 127.0.0.1 only and accepts CONNECT to port 443 only;
 - dials only public (is_global) addresses, checking the address it dials, so
-  other apps on the phone cannot use it to reach loopback or the LAN;
+  other apps on the phone cannot use it to reach loopback or the LAN (an
+  IPv4-mapped or well-known-prefix NAT64 address is judged by its IPv4 address);
 - never sees TLS plaintext and never logs request headers;
 - with --auth-file, refuses requests whose Proxy-Authorization (Basic, any user
   name) does not carry the token in that file, so other apps on the phone
@@ -78,14 +79,25 @@ def authorized(head, token):
     return False
 
 
+NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")   # RFC 6052 well-known prefix
+
+
 def is_global_ip(ip):
-    """True only for public unicast addresses (IPv4-mapped checked as IPv4)."""
+    """True only for public unicast addresses.
+
+    IPv4-mapped and well-known-prefix NAT64 addresses are checked as the IPv4
+    address they carry: Python counts 64:ff9b::7f00:1 (NAT64 for 127.0.0.1) as
+    global. A network-specific NAT64 prefix cannot be recognized and is not.
+    """
     try:
         addr = ipaddress.ip_address(ip.split("%", 1)[0])
     except ValueError:
         return False
-    if addr.version == 6 and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+    if addr.version == 6:
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr in NAT64_PREFIX:
+            addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return addr.is_global and not addr.is_multicast
 
 

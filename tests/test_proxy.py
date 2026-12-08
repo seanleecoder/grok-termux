@@ -33,6 +33,14 @@ class AddressFilterTest(unittest.TestCase):
             self.assertTrue(gp.is_global_ip(ip), ip)
 
 
+    def test_nat64_is_judged_by_its_ipv4_address(self):
+        # RFC 6052 well-known prefix: Python itself calls all of these global.
+        for ip in ("64:ff9b::7f00:1", "64:ff9b::c0a8:101", "64:ff9b::a00:1", "64:ff9b::",
+                   "64:ff9b::e000:1", "64:ff9b::a9fe:101", "64:ff9b:1::a00:1"):
+            self.assertFalse(gp.is_global_ip(ip), ip)
+        for ip in ("64:ff9b::35c:81b7", "64:ff9b::101:101"):
+            self.assertTrue(gp.is_global_ip(ip), ip)
+
 async def read_status(reader):
     head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
     return head.split(b"\r\n", 1)[0].decode()
