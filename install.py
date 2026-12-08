@@ -8,8 +8,9 @@ Install copies bin/grok to ~/.local/bin/grok (and a reference copy to
 ~/.grok/termux/grok-wrapper.bak for the wrapper's integrity check) and the
 libexec helpers to ~/.grok/termux/, adds the keys below to ~/.grok/config.toml
 where missing (grok's own keys are left alone), enforces 0700 on ~/.grok and
-~/.grok/termux, and warns about anything else grok needs. It does not download
-or install the grok binary itself.
+~/.grok/termux, and warns about anything else grok needs. When the proxy
+script changes, a running proxy is stopped so that the next grok starts the
+new one. It does not download or install the grok binary itself.
 
 Uninstall stops the loopback proxy, removes ~/.local/bin/grok (only if it is
 the installed wrapper), ~/.grok/termux and the loader link, and removes from
@@ -255,6 +256,28 @@ def proxy_pid(t):
     return pid if os.fsencode(os.path.join(t, "grok-dns-proxy.py")) in args else None
 
 
+def stop_proxy(pid):
+    """SIGTERM the proxy and give it time to remove its pidfile."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not os.path.exists("/proc/%d" % pid):
+                break
+            time.sleep(0.1)
+    except OSError as e:
+        say("could not stop the proxy: %s" % e)
+        return False
+    return True
+
+
+def same_bytes(a, b):
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
 def uninstall(home, dry, gld):
     gh = os.path.join(home, ".grok")
     t = os.path.join(gh, "termux")
@@ -303,14 +326,7 @@ def uninstall(home, dry, gld):
         return 0
 
     if pid:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(50):  # let it remove its pidfile before the directory goes
-                if not os.path.exists("/proc/%d" % pid):
-                    break
-                time.sleep(0.1)
-        except OSError as e:
-            say("could not stop the proxy: %s" % e)
+        stop_proxy(pid)  # before the directory, and with it its pidfile, goes
     if new != text:
         atomic_copy(cfg, cfg + ".bak-termux", 0o600)
         atomic_write(cfg, new, 0o600)
@@ -373,7 +389,14 @@ def main(argv):
     if termux_exec is None:
         warnings.append("no termux-exec library in %s/lib: [env] LD_PRELOAD not added "
                         "(pkg install termux-exec, then run install again)" % PREFIX)
+    # A running proxy keeps its old code (the wrapper reuses any live proxy):
+    # stop it when its script changes, so the next grok starts the new one.
+    proxy_changed = not same_bytes(os.path.join(REPO, "libexec", "grok-dns-proxy.py"),
+                                   os.path.join(t, "grok-dns-proxy.py"))
     if dry:
+        pid = proxy_pid(t) if proxy_changed else None
+        if pid:
+            say("would stop the loopback proxy (pid %d): its script changes" % pid)
         for w in warnings:
             say("WARNING: " + w)
         say("dry run: nothing written")
@@ -385,6 +408,9 @@ def main(argv):
     os.makedirs(os.path.dirname(binpath), exist_ok=True)
     for h in HELPERS:
         atomic_copy(os.path.join(REPO, "libexec", h), os.path.join(t, h), 0o700)
+    pid = proxy_pid(t) if proxy_changed else None   # after the copy: a restart gets the new script
+    if pid and stop_proxy(pid):
+        say("stopped the loopback proxy (pid %d); the next grok starts the updated one" % pid)
     atomic_copy(os.path.join(REPO, "bin", "grok"), os.path.join(t, "grok-wrapper.bak"), 0o600)
     atomic_copy(os.path.join(REPO, "bin", "grok"), binpath, 0o700)
     old_shell = os.path.join(t, "shell")

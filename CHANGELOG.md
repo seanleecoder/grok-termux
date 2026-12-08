@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The loopback proxy tried a host's addresses one at a time with 30 seconds
+  each, so on a network whose IPv6 (NAT64) path is down, grok timed out before
+  any IPv4 address was tried (`grok usage`: "the operation timed out"). It now
+  races the addresses RFC 8305 style: families interleaved, a new attempt every
+  0.25 s or as soon as one fails, one 30 s limit for the whole race. It still
+  dials only the vetted address literals.
+- `install.py` stops a running proxy when the proxy script changed; before, the
+  wrapper kept using the old proxy until it exited.
+
 ### Security
 
 - The proxy refused IPv4-mapped loopback and LAN addresses but not their

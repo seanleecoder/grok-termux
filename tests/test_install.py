@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import unittest.mock
@@ -299,6 +300,46 @@ class MainTest(unittest.TestCase):
         self.assertEqual(doc.get("env", {}), {})
         with open(self.cfg + ".bak-termux") as f:
             self.assertIn(installed, f.read())
+
+    def fake_proxy(self):
+        """A process whose command line names the installed proxy script, with its pidfile."""
+        t = os.path.join(self.gh, "termux")
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
+                                 os.path.join(t, "grok-dns-proxy.py")])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        with open(os.path.join(t, "proxy.pid"), "w") as f:
+            f.write("%d 4242\n" % proc.pid)
+        for _ in range(50):   # until /proc shows the final command line
+            if inst.proxy_pid(t) == proc.pid:
+                break
+            time.sleep(0.05)
+        self.assertEqual(inst.proxy_pid(t), proc.pid)
+        return proc
+
+    def test_changed_proxy_script_stops_the_running_proxy(self):
+        self.main()
+        installed = os.path.join(self.gh, "termux", "grok-dns-proxy.py")
+        with open(installed, "a") as f:
+            f.write("# an older version\n")
+        proc = self.fake_proxy()
+        rc, out = self.main("--dry-run")
+        self.assertIn("would stop the loopback proxy (pid %d)" % proc.pid, out)
+        self.assertIsNone(proc.poll())
+        rc, out = self.main()
+        self.assertEqual(rc, 0)
+        self.assertIn("stopped the loopback proxy (pid %d)" % proc.pid, out)
+        self.assertIsNotNone(proc.wait(5))
+        self.assertTrue(inst.same_bytes(installed, os.path.join(HERE, "..", "libexec", "grok-dns-proxy.py")))
+
+    def test_unchanged_proxy_script_keeps_the_running_proxy(self):
+        self.main()
+        proc = self.fake_proxy()
+        rc, out = self.main("--dry-run")
+        self.assertNotIn("loopback proxy", out)
+        rc, out = self.main()
+        self.assertNotIn("loopback proxy", out)
+        self.assertIsNone(proc.poll())
 
     def test_uninstall_keeps_a_foreign_wrapper_and_loader_link(self):
         self.main()

@@ -20,7 +20,7 @@ is a wrapper and three small helpers that fix them:
 | --- | --- |
 | grok's sandbox uses Landlock; on some Android vendor kernels a Landlock call restarts the device (observed on a Samsung Galaxy SM-S942B, Android 17, kernel 6.12.69-android16) | `grok-seccomp-exec.py` starts grok under a seccomp filter that makes `landlock_create_ruleset/add_rule/restrict_self` fail with `ENOSYS` for grok and every process it starts; `GROK_SANDBOX=off` as well |
 | grok unpacks a glibc Node (its background service) and Deno into `~/.grok/runtime`, and re-unpacks them when their size or mtime changes | `interp-patch.py` rewrites their `PT_INTERP` in place, same size and mtime, to `/data/data/com.termux/gld`, a symlink to Termux's glibc loader (`glibc-runner`) |
-| the static front end resolves DNS through `/etc/resolv.conf`, which Android does not have | `grok-dns-proxy.py`, a loopback HTTPS CONNECT proxy in Termux Python (Android's resolver); port 443 and public addresses only |
+| the static front end resolves DNS through `/etc/resolv.conf`, which Android does not have | `grok-dns-proxy.py`, a loopback HTTPS CONNECT proxy in Termux Python (Android's resolver); port 443 and public addresses only; it tries IPv6 and IPv4 addresses side by side, so a network with a broken IPv6 or NAT64 path still works |
 | glibc Node cannot have Termux's bionic `termux-exec` in `LD_PRELOAD` | grok runs without it; `~/.grok/config.toml` `[env]` gives it back to the commands grok runs and empties the proxy variables for them |
 
 ## Security
@@ -126,8 +126,9 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
    adds `[cli] auto_update = false` and `[env]` (`LD_PRELOAD` = your
    termux-exec library, empty `HTTPS_PROXY`/`https_proxy`/`NODE_USE_ENV_PROXY`)
    to `~/.grok/config.toml` where missing; the previous file is kept as
-   `config.toml.bak-termux`. `--dry-run` shows what it would do. It warns
-   about anything else that is missing.
+   `config.toml.bak-termux`. When the proxy script changed, a running proxy
+   is stopped so the next `grok` starts the new one. `--dry-run` shows what it
+   would do. It warns about anything else that is missing.
 
 6. Check, sign in, start:
 
@@ -178,7 +179,9 @@ grok's Node service has been; if something stops connecting, turn it off.
 - `update recovery pending`: an update was interrupted;
   `grok --termux-rollback` finishes the recovery.
 - Network errors: see `~/.grok/termux/proxy.log` and `proxy.err` (they never
-  contain request headers or tokens).
+  contain request headers or tokens). `connect HOST via IP after N failed`
+  means some of a host's addresses are unreachable from this network (often
+  its IPv6 or NAT64 path) and another one was used.
 - When reporting a problem, include `grok --termux-status` output, never
   `~/.grok/auth.json` or `proxy.token`.
 
