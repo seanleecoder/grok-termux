@@ -32,7 +32,6 @@ class AddressFilterTest(unittest.TestCase):
         for ip in ("1.1.1.1", "2606:4700::6812:1250", "::ffff:1.1.1.1"):
             self.assertTrue(gp.is_global_ip(ip), ip)
 
-
     def test_nat64_is_judged_by_its_ipv4_address(self):
         # RFC 6052 well-known prefix: Python itself calls all of these global.
         for ip in ("64:ff9b::7f00:1", "64:ff9b::c0a8:101", "64:ff9b::a00:1", "64:ff9b::",
@@ -40,6 +39,163 @@ class AddressFilterTest(unittest.TestCase):
             self.assertFalse(gp.is_global_ip(ip), ip)
         for ip in ("64:ff9b::35c:81b7", "64:ff9b::101:101"):
             self.assertTrue(gp.is_global_ip(ip), ip)
+
+
+class InterleaveTest(unittest.TestCase):
+    def test_families_alternate_from_the_first_one(self):
+        v6 = ["2001:db8::1", "2001:db8::2", "2001:db8::3"]
+        v4 = ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
+        self.assertEqual(gp.interleave_addrs(v6 + v4),
+                         ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2", "2001:db8::3", "192.0.2.3"])
+        self.assertEqual(gp.interleave_addrs(v4[:1] + v6 + v4[1:]),
+                         ["192.0.2.1", "2001:db8::1", "192.0.2.2", "2001:db8::2", "192.0.2.3", "2001:db8::3"])
+        self.assertEqual(gp.interleave_addrs(v6[:1] + v4), ["2001:db8::1", "192.0.2.1", "192.0.2.2", "192.0.2.3"])
+        self.assertEqual(gp.interleave_addrs(v4), v4)
+        self.assertEqual(gp.interleave_addrs([]), [])
+
+    def test_capped(self):
+        addrs = ["192.0.2.%d" % i for i in range(1, 40)]
+        self.assertEqual(gp.interleave_addrs(addrs), addrs[:gp.MAX_CONNECT_ADDRS])
+
+
+class FakeWriter:
+    def __init__(self, ip):
+        self.ip = ip
+        self.transport = Mock()
+
+
+class ConnectAnyTest(unittest.IsolatedAsyncioTestCase):
+    """connect_any with dial() replaced: no socket is opened."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        self.log_path = os.path.join(d, "log")
+        self.enterContext(patch.multiple(gp, LOG_PATH=self.log_path, CONNECT_STAGGER=0.05, CONNECT_TIMEOUT=5.0))
+        self.dialed, self.cancelled, self.writers = [], [], []
+
+    def fake_dial(self, behaviour):
+        async def dial(ip, port):
+            self.dialed.append(ip)
+            try:
+                result = await behaviour(ip)
+            except asyncio.CancelledError:
+                self.cancelled.append(ip)
+                raise
+            return result
+        return dial
+
+    def connected(self, ip):
+        w = FakeWriter(ip)
+        self.writers.append(w)
+        return (Mock(), w)
+
+    def log_lines(self):
+        return read(self.log_path).splitlines() if os.path.exists(self.log_path) else []
+
+    async def race(self, addrs, behaviour):
+        with patch.object(gp, "dial", self.fake_dial(behaviour)):
+            start = time.monotonic()
+            result = await gp.connect_any("host.test", 443, addrs)
+            return result, time.monotonic() - start
+
+    async def test_dead_ipv6_falls_back_to_ipv4_at_once(self):
+        async def behaviour(ip):
+            if ":" in ip:
+                await asyncio.sleep(100)   # black-holed, as on a broken NAT64 path
+            return self.connected(ip)
+        result, took = await self.race(["64:ff9b::1", "64:ff9b::2", "64:ff9b::3", "192.0.2.1"], behaviour)
+        self.assertEqual(result[1].ip, "192.0.2.1")
+        self.assertLess(took, 1)
+        self.assertEqual(self.dialed, ["64:ff9b::1", "192.0.2.1"])
+        self.assertEqual(self.cancelled, ["64:ff9b::1"])
+        self.assertEqual(self.log_lines(), [])      # a cancelled loser is not a failure
+
+    async def test_a_failure_starts_the_next_attempt_without_waiting(self):
+        async def behaviour(ip):
+            if ip == "2001:db8::1":
+                raise ConnectionRefusedError()
+            return self.connected(ip)
+        with patch.object(gp, "CONNECT_STAGGER", 5.0):
+            result, took = await self.race(["2001:db8::1", "192.0.2.1"], behaviour)
+        self.assertEqual(result[1].ip, "192.0.2.1")
+        self.assertLess(took, 1)
+        lines = self.log_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith(
+            "connect host.test:443 via 192.0.2.1 after 1 failed (2001:db8::1: ConnectionRefusedError)"), lines)
+
+    async def test_one_deadline_for_the_whole_race(self):
+        async def behaviour(ip):
+            await asyncio.sleep(100)
+        addrs = ["2001:db8::1", "2001:db8::2", "192.0.2.1"]
+        with patch.object(gp, "CONNECT_TIMEOUT", 0.3):
+            result, took = await self.race(addrs, behaviour)
+        self.assertIsNone(result)
+        self.assertLess(took, 1)                    # not 3 x CONNECT_TIMEOUT
+        self.assertEqual(sorted(self.cancelled), sorted(addrs))
+        lines = self.log_lines()
+        self.assertEqual([l.split(" ", 1)[1] for l in lines],
+                         ["connect host.test:443 via %s failed: TimeoutError" % ip
+                          for ip in ["2001:db8::1", "192.0.2.1", "2001:db8::2"]])
+
+    async def test_only_started_attempts_are_logged_at_the_deadline(self):
+        async def behaviour(ip):
+            await asyncio.sleep(100)
+        addrs = ["192.0.2.%d" % i for i in range(1, 11)]
+        with patch.multiple(gp, CONNECT_TIMEOUT=0.12, CONNECT_STAGGER=0.05):
+            result, _ = await self.race(addrs, behaviour)
+        self.assertIsNone(result)
+        self.assertLess(len(self.dialed), len(addrs))
+        logged = [l.split(" via ")[1].split(" ")[0] for l in self.log_lines()]
+        self.assertEqual(logged, self.dialed)
+
+    async def test_all_fail_logs_each_address(self):
+        async def behaviour(ip):
+            raise OSError("unreachable")
+        result, _ = await self.race(["2001:db8::1", "192.0.2.1"], behaviour)
+        self.assertIsNone(result)
+        self.assertEqual([l.split(" ", 1)[1] for l in self.log_lines()],
+                         ["connect host.test:443 via 2001:db8::1 failed: OSError",
+                          "connect host.test:443 via 192.0.2.1 failed: OSError"])
+
+    async def test_a_second_connection_is_aborted(self):
+        both = asyncio.Event()
+
+        async def behaviour(ip):
+            if len(self.dialed) == 2:
+                both.set()
+            await both.wait()
+            return self.connected(ip)
+        with patch.object(gp, "CONNECT_STAGGER", 0.01):
+            result, _ = await self.race(["2001:db8::1", "192.0.2.1"], behaviour)
+        self.assertEqual(len(self.writers), 2)
+        loser = [w for w in self.writers if w is not result[1]]
+        self.assertEqual(len(loser), 1)
+        loser[0].transport.abort.assert_called_once()
+        result[1].transport.abort.assert_not_called()
+
+    async def test_cancelling_the_race_cancels_every_attempt(self):
+        async def behaviour(ip):
+            await asyncio.sleep(100)
+        with patch.object(gp, "dial", self.fake_dial(behaviour)):
+            task = asyncio.create_task(gp.connect_any("host.test", 443, ["2001:db8::1", "192.0.2.1", "192.0.2.2"]))
+            while len(self.dialed) < 3:
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(sorted(self.cancelled), sorted(self.dialed))
+        self.assertEqual(self.log_lines(), [])
+
+    async def test_dial_uses_the_literal_address(self):
+        with patch.object(gp.asyncio, "open_connection", AsyncMock(return_value=("r", "w"))) as oc:
+            self.assertEqual(await gp.dial("2001:db8::1", 443), ("r", "w"))
+            self.assertEqual(await gp.dial("192.0.2.1", 443), ("r", "w"))
+        self.assertEqual(oc.await_args_list[0].args, ("2001:db8::1", 443))
+        self.assertEqual(oc.await_args_list[0].kwargs, {"family": socket.AF_INET6, "flags": socket.AI_NUMERICHOST})
+        self.assertEqual(oc.await_args_list[1].kwargs["family"], socket.AF_INET)
+
 
 async def read_status(reader):
     head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
@@ -149,6 +305,35 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
             _, w, status = await self.connect(target)
             self.assertIn("403", status, target)
             w.close()
+
+    async def test_falls_back_past_dead_addresses_end_to_end(self):
+        self.allow_local()
+        real_dial = gp.dial
+
+        async def dial(ip, port):
+            if ip != "127.0.0.1":
+                await asyncio.sleep(100)   # unreachable NAT64 / IPv6 addresses
+            return await real_dial(ip, port)
+        resolved = AsyncMock(return_value=["64:ff9b::1", "64:ff9b::2", "64:ff9b::3", "127.0.0.1"])
+        with patch.multiple(gp, dial=dial, resolve=resolved, CONNECT_STAGGER=0.05):
+            start = time.monotonic()
+            r, w, status = await self.connect("host.test:%d" % self.up_port)
+            self.assertIn("200", status)
+            self.assertLess(time.monotonic() - start, 1)
+            w.write(b"hi")
+            w.write_eof()
+            self.assertEqual(await asyncio.wait_for(r.read(), 5), b"ECHO:hi")
+            w.close()
+
+    async def test_non_global_answers_are_never_dialed(self):
+        gp.ALLOWED_PORTS = {self.up_port}
+        dial = AsyncMock()
+        resolved = AsyncMock(return_value=["127.0.0.1", "64:ff9b::7f00:1", "192.168.1.1"])
+        with patch.multiple(gp, dial=dial, resolve=resolved):
+            _, w, status = await self.connect("host.test:%d" % self.up_port)
+            self.assertIn("403", status)
+            w.close()
+        dial.assert_not_awaited()
 
     async def test_half_close_delivers_full_response(self):
         self.allow_local()

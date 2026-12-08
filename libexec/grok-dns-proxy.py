@@ -7,6 +7,9 @@ Termux's Python resolves through Android's resolver. The proxy:
 - dials only public (is_global) addresses, checking the address it dials, so
   other apps on the phone cannot use it to reach loopback or the LAN (an
   IPv4-mapped or well-known-prefix NAT64 address is judged by its IPv4 address);
+- races the resolved addresses RFC 8305 style (families interleaved, a new
+  attempt every CONNECT_STAGGER seconds or as soon as one fails), so a network
+  whose IPv6 or NAT64 path is down still connects over IPv4 at once;
 - never sees TLS plaintext and never logs request headers;
 - with --auth-file, refuses requests whose Proxy-Authorization (Basic, any user
   name) does not carry the token in that file, so other apps on the phone
@@ -32,7 +35,9 @@ ALLOWED_PORTS = {443}
 IDLE_TIMEOUT = 600.0      # close a tunnel when neither direction moved this long
 POLL = 30.0               # read poll interval used to check the idle time
 HEADER_TIMEOUT = 30.0
-CONNECT_TIMEOUT = 30.0
+CONNECT_TIMEOUT = 30.0    # for the whole connection race, not for each address
+CONNECT_STAGGER = 0.25    # RFC 8305 connection attempt delay
+MAX_CONNECT_ADDRS = 16
 MAX_TUNNELS = 128
 MAX_SLOT_WAITERS = 128
 SLOT_WAIT_TIMEOUT = 2.0
@@ -202,6 +207,94 @@ async def resolve(host, port):
     return seen
 
 
+def family_of(ip):
+    return socket.AF_INET6 if ":" in ip else socket.AF_INET
+
+
+def interleave_addrs(addrs):
+    """The resolver's first address first, then families alternating, each in resolver order (RFC 8305)."""
+    if not addrs:
+        return []
+    first = family_of(addrs[0])
+    same = [a for a in addrs if family_of(a) == first]
+    other = [a for a in addrs if family_of(a) != first]
+    out = []
+    for i in range(max(len(same), len(other))):
+        out += same[i:i + 1] + other[i:i + 1]
+    return out[:MAX_CONNECT_ADDRS]
+
+
+async def dial(ip, port):
+    """Connect to one vetted IP literal: no name resolution can change the address dialed."""
+    return await asyncio.open_connection(ip, port, family=family_of(ip), flags=socket.AI_NUMERICHOST)
+
+
+async def drop_attempts(tasks):
+    """Cancel connection attempts and abort any that connected anyway."""
+    for t in tasks:
+        t.cancel()
+    try:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        for t in tasks:
+            if t.done() and not t.cancelled() and t.exception() is None:
+                abort(t.result()[1])
+
+
+async def connect_any(host, port, addrs):
+    """(reader, writer) of the first address in addrs to connect, or None.
+
+    A new attempt starts every CONNECT_STAGGER seconds or as soon as one fails;
+    CONNECT_TIMEOUT bounds the whole race. Every address in addrs must already
+    have passed ALLOW_IP: it is dialed as is.
+    """
+    order = interleave_addrs(addrs)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + CONNECT_TIMEOUT
+    pending = {}     # task -> address
+    errors = {}      # address -> exception name of a failed attempt
+    winner = None
+    started = 0
+    try:
+        while winner is None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            if started < len(order):
+                ip = order[started]
+                started += 1
+                pending[asyncio.ensure_future(dial(ip, port))] = ip
+            if not pending:
+                break
+            wait = min(CONNECT_STAGGER, remaining) if started < len(order) else remaining
+            done, _ = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                ip = pending.pop(t)
+                if t.exception() is not None:
+                    errors[ip] = type(t.exception()).__name__
+                elif winner is None:
+                    winner = (ip, t.result())
+                else:
+                    abort(t.result()[1])
+    finally:
+        try:
+            await drop_attempts(list(pending))
+        except BaseException:
+            if winner is not None:
+                abort(winner[1][1])
+            raise
+    attempted = order[:started]
+    if winner is None:
+        for ip in attempted:
+            log("connect %s:%d via %s failed: %s" % (printable(host), port, ip, errors.get(ip, "TimeoutError")))
+        return None
+    if errors:
+        log("connect %s:%d via %s after %d failed (%s)" % (
+            printable(host), port, winner[0], len(errors),
+            ", ".join("%s: %s" % (ip, errors[ip]) for ip in attempted if ip in errors)))
+    return winner[1]
+
+
 class TunnelSlots:
     def __init__(self):
         self.sem = asyncio.Semaphore(MAX_TUNNELS)
@@ -273,12 +366,7 @@ async def handle(creader, cwriter, slots):
                 log("refused %s:%d (no public address)" % (printable(host), port))
                 await respond_and_close(cwriter, "403 Forbidden")
                 return
-            for ip in allowed:
-                try:
-                    upstream = await asyncio.wait_for(asyncio.open_connection(ip, port), CONNECT_TIMEOUT)
-                    break
-                except Exception as e:
-                    log("connect %s:%d via %s failed: %s" % (printable(host), port, ip, type(e).__name__))
+            upstream = await connect_any(host, port, allowed)
             if upstream is None:
                 await respond_and_close(cwriter, "502 Bad Gateway")
                 return
