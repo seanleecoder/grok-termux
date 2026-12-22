@@ -18,7 +18,7 @@
 # Source: https://github.com/seanleecoder/grok-termux
 set -u
 
-GROK_TERMUX_VERSION=0.1.0
+GROK_TERMUX_VERSION=0.1.1
 
 PREFIX_DIR=/data/data/com.termux/files/usr
 PY="$PREFIX_DIR/bin/python3"
