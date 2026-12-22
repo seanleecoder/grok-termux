@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
 ### Fixed
 
 - The loopback proxy tried a host's addresses one at a time with 30 seconds
