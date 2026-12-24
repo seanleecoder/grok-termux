@@ -6,8 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `install.py` only copies files. It checks `~/.grok/config.toml` and prints the
+  settings to add instead of editing the file, and exits 1 while some are missing.
+
 ### Removed
 
+- `install.py --uninstall`, `--dry-run` and `--home`. The README lists the commands
+  to uninstall.
 - `grok --termux-proxy-auth` and the proxy's token check. It was off by default.
   If you had turned it on, any app on the phone can use the loopback proxy again,
   for public addresses on port 443 only. You can delete `~/.grok/termux/proxy.token`.

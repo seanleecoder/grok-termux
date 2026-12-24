@@ -94,14 +94,21 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
    )
    ```
 
-4. grok's update channel in `~/.grok/config.toml`. If the file does not
-   exist yet, this creates it; if it does, add the same lines by hand:
+4. The settings in `~/.grok/config.toml`. If the file does not exist yet,
+   this creates it; if it does, add the same lines by hand:
 
    ```bash
    [ -e ~/.grok/config.toml ] || cat > ~/.grok/config.toml <<'EOF'
    [cli]
    channel = "unified"
    installer = "internal"
+   auto_update = false   # updates only through grok --termux-update
+
+   [env]   # for the commands grok runs: termux-exec back, the loopback proxy off
+   LD_PRELOAD = "/data/data/com.termux/files/usr/lib/libtermux-exec-ld-preload.so"
+   HTTPS_PROXY = ""
+   https_proxy = ""
+   NODE_USE_ENV_PROXY = ""
 
    [cli.channels.unified]
    binary = "agent-host"
@@ -121,13 +128,10 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
    python3 -I -B ~/grok-termux/install.py
    ```
 
-   This installs `~/.local/bin/grok`, the helpers in `~/.grok/termux/`, and
-   adds `[cli] auto_update = false` and `[env]` (`LD_PRELOAD` = your
-   termux-exec library, empty `HTTPS_PROXY`/`https_proxy`/`NODE_USE_ENV_PROXY`)
-   to `~/.grok/config.toml` where missing; the previous file is kept as
-   `config.toml.bak-termux`. When the proxy script changed, a running proxy
-   is stopped so the next `grok` starts the new one. `--dry-run` shows what it
-   would do. It warns about anything else that is missing.
+   This installs `~/.local/bin/grok` and the helpers in `~/.grok/termux/`. It
+   then checks `config.toml` and prints the settings to add or change, with
+   your phone's own termux-exec library; it never edits the file. Run it again
+   after every `git pull`.
 
 6. Check, sign in, start:
 
@@ -188,16 +192,14 @@ DNS and VPN) and `NO_PROXY` (loopback added); it removes `LD_PRELOAD`.
 ## Uninstall
 
 ```bash
-grok leader kill                                  # stop grok's background service
-python3 -I -B ~/grok-termux/install.py --uninstall
+grok leader kill                                      # stop grok's background service
+kill "$(cut -d' ' -f1 ~/.grok/termux/proxy.pid)"      # stop the loopback proxy
+rm -r ~/.grok/termux ~/.local/bin/grok /data/data/com.termux/gld
 ```
 
-This stops the proxy and removes `~/.local/bin/grok` (if it is the installed
-wrapper), `~/.grok/termux` (helpers, logs, rollback copies), the loader link
-`/data/data/com.termux/gld`, and the `config.toml` keys install added
-(unchanged ones only; the file is backed up as `config.toml.bak-termux`).
-It keeps the grok binary, your login and grok's settings. To remove those
-too: `grok logout`, then `rm -rf ~/.grok ~/.local/bin/grok`.
+Then remove `auto_update` and the four `[env]` keys from `~/.grok/config.toml`.
+This keeps the grok binary, your login and grok's settings. To remove those
+too, run `grok logout` first, and `rm -r ~/.grok` at the end.
 
 ## Tests
 

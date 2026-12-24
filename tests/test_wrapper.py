@@ -142,6 +142,9 @@ class WrapperTest(unittest.TestCase):
         self.env = {"HOME": self.home, "PATH": os.path.join(self.home, ".local", "bin") + ":" + os.environ["PATH"],
                     "TMPDIR": os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"),
                     "GROK_TERMUX_GLD": self.gld, "LD_PRELOAD": TERMUX_EXEC}
+        Path(self.gh, "config.toml").write_text(
+            '[cli]\nauto_update = false\n[env]\nLD_PRELOAD = "%s"\nHTTPS_PROXY = ""\nhttps_proxy = ""\n'
+            'NODE_USE_ENV_PROXY = ""\n' % TERMUX_EXEC)
         subprocess.run([sys.executable, "-I", "-B", os.path.join(REPO, "install.py")],
                        env=self.env, check=True, capture_output=True)
 

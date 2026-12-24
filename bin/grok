@@ -11,7 +11,7 @@
 #   HTTPS goes through a loopback CONNECT proxy (port 443, public addresses
 #   only) run by Termux Python.
 # - Commands grok runs get termux-exec back and lose the proxy variables via
-#   ~/.grok/config.toml [env] (LD_PRELOAD set, proxy variables emptied); see install.py.
+#   ~/.grok/config.toml [env]; install.py checks it.
 #
 # Extra commands: grok --termux-status | --termux-update [ARGS] | --termux-rollback
 # Source: https://github.com/seanleecoder/grok-termux
