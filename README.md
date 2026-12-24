@@ -212,7 +212,6 @@ wrapper tests are skipped with a reason and the rest run. The wrapper tests
 use a fake grok binary in a throwaway `HOME` and the test-only link
 `/data/data/com.termux/gldt`; no test touches `~/.grok` or the real proxy.
 
-## Contributing and license
+## License
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-MIT licensed; see [LICENSE](LICENSE).
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). MIT licensed; see [LICENSE](LICENSE).
