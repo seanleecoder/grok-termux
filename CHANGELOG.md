@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- `grok --termux-proxy-auth` and the proxy's token check. It was off by default.
+  If you had turned it on, any app on the phone can use the loopback proxy again,
+  for public addresses on port 443 only. You can delete `~/.grok/termux/proxy.token`.
+
 ## [0.1.1] - 2026-12-22
 
 ### Fixed

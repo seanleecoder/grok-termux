@@ -35,8 +35,7 @@ Read this before installing.
   all apps, so any app on the phone can connect to the proxy. It only dials
   public addresses on port 443, but traffic an app sends through it leaves
   the phone as Termux's traffic, so per-app firewall or VPN rules for that
-  app do not apply to it. `grok --termux-proxy-auth on` makes the proxy
-  require a per-install token (see [Proxy authentication](#proxy-authentication)).
+  app do not apply to it.
 - **The download check is an integrity check.** The `.sha256` file comes from
   the same server as the binary, so it detects a corrupted download, not a
   compromised server.
@@ -145,7 +144,6 @@ grok ...                        # as upstream
 grok --termux-status            # read-only: wrapper, binary, loader link, proxy, runtime patch state, selftests
 grok --termux-update            # grok update, then re-unpack + patch + smoke test; restores the old binary on failure
 grok --termux-rollback          # switch to the previous binary (~/.grok/downloads or ~/.grok/termux/rollback)
-grok --termux-proxy-auth on|off # require a per-install token at the loopback proxy (off by default)
 ```
 
 Do not run `grok update` directly: the auto-update switch is off, and
@@ -158,16 +156,6 @@ unset), `SSL_CERT_FILE` (Termux's CA bundle), `BROWSER=termux-open-url` (for
 service reads them too, so its traffic also uses Android's resolver, Private
 DNS and VPN) and `NO_PROXY` (loopback added); it removes `LD_PRELOAD`.
 
-### Proxy authentication
-
-`grok --termux-proxy-auth on` writes a random token to
-`~/.grok/termux/proxy.token` (mode 0600), restarts the proxy so that it
-refuses requests without the token as the Basic proxy password, and stops
-grok's background service so it restarts with the new proxy URL. The token
-is never printed or logged. `off` removes it. It is off by default: grok's
-front end was checked to send the credentials, but not every network path of
-grok's Node service has been; if something stops connecting, turn it off.
-
 ## Troubleshooting
 
 - `grok: command not found`, or `--termux-status` warns that `grok` on PATH
@@ -179,11 +167,11 @@ grok's Node service has been; if something stops connecting, turn it off.
 - `update recovery pending`: an update was interrupted;
   `grok --termux-rollback` finishes the recovery.
 - Network errors: see `~/.grok/termux/proxy.log` and `proxy.err` (they never
-  contain request headers or tokens). `connect HOST via IP after N failed`
+  contain request headers). `connect HOST via IP after N failed`
   means some of a host's addresses are unreachable from this network (often
   its IPv6 or NAT64 path) and another one was used.
 - When reporting a problem, include `grok --termux-status` output, never
-  `~/.grok/auth.json` or `proxy.token`.
+  `~/.grok/auth.json`.
 
 ## Limits
 

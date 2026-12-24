@@ -17,7 +17,6 @@ installer after changing anything here. Human contributors: see
    keep size and mtime when it writes.
 4. Tests must not touch the real `/data/data/com.termux/gld`, `~/.grok` or the
    live proxy: use a throwaway `HOME` and `GROK_TERMUX_GLD`.
-5. No credentials in logs or test output; never print `~/.grok/auth.json` or
-   the proxy token.
+5. No credentials in logs or test output; never print `~/.grok/auth.json`.
 6. Python #! lines combine flags (`python3 -IB`): Linux passes everything after
    the interpreter as one argument.

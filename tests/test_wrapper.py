@@ -656,60 +656,6 @@ class WrapperTest(unittest.TestCase):
     def test_status_reports_version(self):
         p = self.grok("--termux-status")
         self.assertRegex(p.stdout, r"^grok-termux \d+\.\d+\.\d+\n")
-        self.assertIn("proxy auth: off", p.stdout)
-
-    # --- proxy authentication --------------------------------------------------------
-    def connect_status(self, port, extra=b""):
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-            s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n%s\r\n" % extra)
-            return s.recv(200).split(b"\r\n", 1)[0].decode()
-
-    def proxy_args(self):
-        pids = self.proxy_pids()
-        self.assertEqual(len(pids), 1)
-        with open("/proc/%d/cmdline" % pids[0], "rb") as f:
-            return f.read().split(b"\0")
-
-    def test_proxy_auth_on_and_off(self):
-        self.grok("a")
-        token_file = os.path.join(self.t, "proxy.token")
-        p = self.grok("--termux-proxy-auth", "on")
-        self.assertIn("proxy authentication on", p.stderr)
-        self.assertIn("leader kill", self.calls())
-        self.assertEqual(self.proxy_pids(), [])               # the old proxy was stopped
-        self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
-        token = read(token_file).strip()
-        self.assertRegex(token, r"^[A-Za-z0-9]{32}$")
-
-        out = self.grok("b").stdout
-        port = int(read(os.path.join(self.t, "proxy.port")))
-        self.assertIn("HTTPS_PROXY=http://grok:%s@127.0.0.1:%d\n" % (token, port), out)
-        self.assertIn(b"--auth-file", self.proxy_args())
-        self.assertIn("407", self.connect_status(port))
-        status = self.grok("--termux-status").stdout
-        self.assertIn("proxy auth: on", status)
-        self.assertNotIn(token, status)
-        self.grok("--termux-proxy-auth", "on")                 # idempotent: same token
-        self.assertEqual(read(token_file).strip(), token)
-
-        self.grok("--termux-proxy-auth", "off")
-        self.assertFalse(os.path.exists(token_file))
-        out = self.grok("c").stdout
-        self.assertRegex(out, r"HTTPS_PROXY=http://127\.0\.0\.1:\d+\n")
-        self.assertNotIn(b"--auth-file", self.proxy_args())
-
-    def test_proxy_in_the_other_mode_is_replaced_at_start(self):
-        self.grok("a")
-        Path(self.t, "proxy.token").write_text("A" * 32 + "\n")   # switched without the command
-        out = self.grok("b").stdout
-        self.assertIn("HTTPS_PROXY=http://grok:%s@" % ("A" * 32), out)
-        self.assertIn(b"--auth-file", self.proxy_args())
-        self.assertIn("leader kill", self.calls())   # the old leader had the old URL
-
-    def test_proxy_auth_usage(self):
-        p = self.grok("--termux-proxy-auth", "maybe", check=False)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("usage: grok --termux-proxy-auth on|off", p.stderr)
 
     def test_status_reports_nested_runtime(self):
         self.grok("a", extra={"FAKE_NESTED_RT": "1"})
