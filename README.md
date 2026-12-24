@@ -35,8 +35,7 @@ Read this before installing.
   all apps, so any app on the phone can connect to the proxy. It only dials
   public addresses on port 443, but traffic an app sends through it leaves
   the phone as Termux's traffic, so per-app firewall or VPN rules for that
-  app do not apply to it. `grok --termux-proxy-auth on` makes the proxy
-  require a per-install token (see [Proxy authentication](#proxy-authentication)).
+  app do not apply to it.
 - **The download check is an integrity check.** The `.sha256` file comes from
   the same server as the binary, so it detects a corrupted download, not a
   compromised server.
@@ -95,14 +94,21 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
    )
    ```
 
-4. grok's update channel in `~/.grok/config.toml`. If the file does not
-   exist yet, this creates it; if it does, add the same lines by hand:
+4. The settings in `~/.grok/config.toml`. If the file does not exist yet,
+   this creates it; if it does, add the same lines by hand:
 
    ```bash
    [ -e ~/.grok/config.toml ] || cat > ~/.grok/config.toml <<'EOF'
    [cli]
    channel = "unified"
    installer = "internal"
+   auto_update = false   # updates only through grok --termux-update
+
+   [env]   # for the commands grok runs: termux-exec back, the loopback proxy off
+   LD_PRELOAD = "/data/data/com.termux/files/usr/lib/libtermux-exec-ld-preload.so"
+   HTTPS_PROXY = ""
+   https_proxy = ""
+   NODE_USE_ENV_PROXY = ""
 
    [cli.channels.unified]
    binary = "agent-host"
@@ -122,13 +128,10 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
    python3 -I -B ~/grok-termux/install.py
    ```
 
-   This installs `~/.local/bin/grok`, the helpers in `~/.grok/termux/`, and
-   adds `[cli] auto_update = false` and `[env]` (`LD_PRELOAD` = your
-   termux-exec library, empty `HTTPS_PROXY`/`https_proxy`/`NODE_USE_ENV_PROXY`)
-   to `~/.grok/config.toml` where missing; the previous file is kept as
-   `config.toml.bak-termux`. When the proxy script changed, a running proxy
-   is stopped so the next `grok` starts the new one. `--dry-run` shows what it
-   would do. It warns about anything else that is missing.
+   This installs `~/.local/bin/grok` and the helpers in `~/.grok/termux/`. It
+   then checks `config.toml` and prints the settings to add or change, with
+   your phone's own termux-exec library; it never edits the file. Run it again
+   after every `git pull`.
 
 6. Check, sign in, start:
 
@@ -145,7 +148,6 @@ grok ...                        # as upstream
 grok --termux-status            # read-only: wrapper, binary, loader link, proxy, runtime patch state, selftests
 grok --termux-update            # grok update, then re-unpack + patch + smoke test; restores the old binary on failure
 grok --termux-rollback          # switch to the previous binary (~/.grok/downloads or ~/.grok/termux/rollback)
-grok --termux-proxy-auth on|off # require a per-install token at the loopback proxy (off by default)
 ```
 
 Do not run `grok update` directly: the auto-update switch is off, and
@@ -158,16 +160,6 @@ unset), `SSL_CERT_FILE` (Termux's CA bundle), `BROWSER=termux-open-url` (for
 service reads them too, so its traffic also uses Android's resolver, Private
 DNS and VPN) and `NO_PROXY` (loopback added); it removes `LD_PRELOAD`.
 
-### Proxy authentication
-
-`grok --termux-proxy-auth on` writes a random token to
-`~/.grok/termux/proxy.token` (mode 0600), restarts the proxy so that it
-refuses requests without the token as the Basic proxy password, and stops
-grok's background service so it restarts with the new proxy URL. The token
-is never printed or logged. `off` removes it. It is off by default: grok's
-front end was checked to send the credentials, but not every network path of
-grok's Node service has been; if something stops connecting, turn it off.
-
 ## Troubleshooting
 
 - `grok: command not found`, or `--termux-status` warns that `grok` on PATH
@@ -179,11 +171,11 @@ grok's Node service has been; if something stops connecting, turn it off.
 - `update recovery pending`: an update was interrupted;
   `grok --termux-rollback` finishes the recovery.
 - Network errors: see `~/.grok/termux/proxy.log` and `proxy.err` (they never
-  contain request headers or tokens). `connect HOST via IP after N failed`
+  contain request headers). `connect HOST via IP after N failed`
   means some of a host's addresses are unreachable from this network (often
   its IPv6 or NAT64 path) and another one was used.
 - When reporting a problem, include `grok --termux-status` output, never
-  `~/.grok/auth.json` or `proxy.token`.
+  `~/.grok/auth.json`.
 
 ## Limits
 
@@ -200,16 +192,14 @@ grok's Node service has been; if something stops connecting, turn it off.
 ## Uninstall
 
 ```bash
-grok leader kill                                  # stop grok's background service
-python3 -I -B ~/grok-termux/install.py --uninstall
+grok leader kill                                      # stop grok's background service
+kill "$(cut -d' ' -f1 ~/.grok/termux/proxy.pid)"      # stop the loopback proxy
+rm -r ~/.grok/termux ~/.local/bin/grok /data/data/com.termux/gld
 ```
 
-This stops the proxy and removes `~/.local/bin/grok` (if it is the installed
-wrapper), `~/.grok/termux` (helpers, logs, rollback copies), the loader link
-`/data/data/com.termux/gld`, and the `config.toml` keys install added
-(unchanged ones only; the file is backed up as `config.toml.bak-termux`).
-It keeps the grok binary, your login and grok's settings. To remove those
-too: `grok logout`, then `rm -rf ~/.grok ~/.local/bin/grok`.
+Then remove `auto_update` and the four `[env]` keys from `~/.grok/config.toml`.
+This keeps the grok binary, your login and grok's settings. To remove those
+too, run `grok logout` first, and `rm -r ~/.grok` at the end.
 
 ## Tests
 
@@ -222,7 +212,6 @@ wrapper tests are skipped with a reason and the rest run. The wrapper tests
 use a fake grok binary in a throwaway `HOME` and the test-only link
 `/data/data/com.termux/gldt`; no test touches `~/.grok` or the real proxy.
 
-## Contributing and license
+## License
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-MIT licensed; see [LICENSE](LICENSE).
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). MIT licensed; see [LICENSE](LICENSE).

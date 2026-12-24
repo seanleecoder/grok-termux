@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `install.py` only copies files. It checks `~/.grok/config.toml` and prints the
+  settings to add instead of editing the file, and exits 1 while some are missing.
+
+### Removed
+
+- `install.py --uninstall`, `--dry-run` and `--home`. The README lists the commands
+  to uninstall.
+- `grok --termux-proxy-auth` and the proxy's token check. It was off by default.
+  If you had turned it on, any app on the phone can use the loopback proxy again,
+  for public addresses on port 443 only. You can delete `~/.grok/termux/proxy.token`.
+
 ## [0.1.1] - 2026-12-22
 
 ### Fixed
@@ -26,20 +39,4 @@ All notable changes to this project are documented here. The format follows
   Python counts as global. NAT64 addresses are now judged by the IPv4 address
   they carry.
 
-## [0.1.0] - 2026-12-07
-
-First public release. Tested with grok 2.0.13 on a Samsung Galaxy SM-S942B
-(Android 17) with termux-exec 2.5.0 and Python 3.14.
-
-### Added
-
-- `bin/grok` wrapper: runs every grok process under a seccomp filter that
-  blocks the Landlock syscalls, patches grok's unpacked glibc runtime to use
-  Termux's glibc loader, and starts a loopback HTTPS CONNECT proxy for DNS.
-- `grok --termux-status`, `--termux-update` (with automatic rollback),
-  `--termux-rollback` and `--termux-proxy-auth on|off` (opt-in token for the
-  loopback proxy).
-- `install.py`: installs the wrapper and helpers, adds the needed keys to
-  `~/.grok/config.toml`, detects the device's termux-exec library, warns
-  about missing prerequisites and PATH order; `--dry-run` and `--uninstall`.
-- Test suite (unittest), CI for the parts that run off Termux.
+Older entries are in the [GitHub releases](https://github.com/seanleecoder/grok-termux/releases).

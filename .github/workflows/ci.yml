@@ -11,7 +11,7 @@ permissions:
 jobs:
   test:
     # Termux-only wrapper tests are skipped here with a reason; run the full
-    # suite on a phone before releasing (see CONTRIBUTING.md).
+    # suite on a phone before releasing (see AGENTS.md).
     strategy:
       fail-fast: false
       matrix:

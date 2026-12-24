@@ -39,7 +39,7 @@ class ShebangTest(unittest.TestCase):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         runs = [
-            (["install.py", "--dry-run", "--home", d], 0),
+            (["install.py", "--help"], 0),
             (["libexec/grok-dns-proxy.py", "--help"], 0),
             (["libexec/interp-patch.py"], 1),                     # usage error
             (["libexec/grok-seccomp-exec.py"], 97),               # usage error

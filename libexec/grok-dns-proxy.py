@@ -10,20 +10,14 @@ Termux's Python resolves through Android's resolver. The proxy:
 - races the resolved addresses RFC 8305 style (families interleaved, a new
   attempt every CONNECT_STAGGER seconds or as soon as one fails), so a network
   whose IPv6 or NAT64 path is down still connects over IPv4 at once;
-- never sees TLS plaintext and never logs request headers;
-- with --auth-file, refuses requests whose Proxy-Authorization (Basic, any user
-  name) does not carry the token in that file, so other apps on the phone
-  cannot use it.
+- never sees TLS plaintext and never logs request headers.
 
-usage: grok-dns-proxy.py --port N [--pidfile FILE] [--log FILE] [--auth-file FILE]
+usage: grok-dns-proxy.py --port N [--pidfile FILE] [--log FILE]
   --port 0 binds a free port; the bound port is written to the pidfile as
   "PID PORT" (atomically).
 """
 import asyncio
-import base64
-import binascii
 from contextlib import asynccontextmanager
-import hmac
 import ipaddress
 import os
 import signal
@@ -45,8 +39,7 @@ LOG_CAP = 256 * 1024
 LOG_HOST_MAX = 255
 
 LOG_PATH = None
-AUTH_TOKEN = None         # bytes; None = no authentication
-USAGE = "usage: grok-dns-proxy.py --port N [--pidfile FILE] [--log FILE] [--auth-file FILE]"
+USAGE = "usage: grok-dns-proxy.py --port N [--pidfile FILE] [--log FILE]"
 
 
 def log(msg):
@@ -65,23 +58,6 @@ def printable(text, cap=LOG_HOST_MAX):
     """Client-supplied text made safe for one log line: escaped and capped."""
     out = "".join(c if c.isprintable() and c != "\\" else repr(c)[1:-1] for c in text[:cap])
     return out + ("...(%d chars)" % len(text) if len(text) > cap else "")
-
-
-def authorized(head, token):
-    """True if a Proxy-Authorization: Basic header carries token as its password."""
-    for line in head.split(b"\r\n")[1:]:
-        name, sep, value = line.partition(b":")
-        if not sep or name.strip().lower() != b"proxy-authorization":
-            continue
-        scheme, _, cred = value.strip().partition(b" ")
-        if scheme.lower() != b"basic":
-            return False
-        try:
-            raw = base64.b64decode(cred.strip(), validate=True)
-        except (binascii.Error, ValueError):
-            return False
-        return hmac.compare_digest(raw.partition(b":")[2], token)
-    return False
 
 
 NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")   # RFC 6052 well-known prefix
@@ -130,9 +106,9 @@ async def close_writer(w, now=False):
         pass
 
 
-async def respond_and_close(w, status, extra=""):
+async def respond_and_close(w, status):
     try:
-        w.write(("HTTP/1.1 %s\r\n%sConnection: close\r\n\r\n" % (status, extra)).encode())
+        w.write(("HTTP/1.1 %s\r\nConnection: close\r\n\r\n" % status).encode())
         await asyncio.wait_for(w.drain(), HEADER_TIMEOUT)
     except Exception:
         pass
@@ -334,11 +310,6 @@ async def handle(creader, cwriter, slots):
         if len(parts) != 3 or parts[0].upper() != "CONNECT":
             await respond_and_close(cwriter, "405 Method Not Allowed")
             return
-        if AUTH_TOKEN is not None and not authorized(head, AUTH_TOKEN):
-            log("refused a request without valid proxy credentials")
-            await respond_and_close(cwriter, "407 Proxy Authentication Required",
-                                    'Proxy-Authenticate: Basic realm="grok-termux"\r\n')
-            return
         host, _, port_s = parts[1].rpartition(":")
         host = host.strip("[]")
         try:
@@ -451,7 +422,7 @@ def parse(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
         raise SystemExit(0)
-    opts = {"--port": None, "--pidfile": None, "--log": None, "--auth-file": None}
+    opts = {"--port": None, "--pidfile": None, "--log": None}
     it = iter(argv)
     for a in it:
         if a not in opts:
@@ -462,22 +433,12 @@ def parse(argv):
         opts[a] = value
     if opts["--port"] is None or not opts["--port"].isdigit() or int(opts["--port"]) > 65535:
         raise SystemExit("--port must be 0..65535")
-    return int(opts["--port"]), opts["--pidfile"], opts["--log"], opts["--auth-file"]
-
-
-def read_token(path):
-    with open(path, "rb") as f:
-        token = f.read().strip()
-    if len(token) < 16 or not token.isalnum():
-        raise SystemExit("%s: the token must be at least 16 letters or digits" % path)
-    return token
+    return int(opts["--port"]), opts["--pidfile"], opts["--log"]
 
 
 def main(argv):
-    global LOG_PATH, AUTH_TOKEN
-    port, pidfile, LOG_PATH, auth_file = parse(argv)
-    if auth_file:
-        AUTH_TOKEN = read_token(auth_file)
+    global LOG_PATH
+    port, pidfile, LOG_PATH = parse(argv)
     # Inherited descriptors (a caller's lock or pipe) must not be held open by
     # this long-lived process; done before asyncio creates its own.
     os.closerange(3, 1024)
