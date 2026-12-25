@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -308,6 +309,20 @@ class WrapperTest(unittest.TestCase):
         self.grok("b")
         self.assertEqual(read(os.path.join(self.t, "proxy.port")).strip(), port1)
         self.assertFalse(any(c.startswith("leader") for c in self.calls()))
+
+    def test_running_proxy_that_refuses_connections_is_replaced(self):
+        self.grok("a")
+        self.stop_proxy()
+        stuck = subprocess.Popen([PREFIX + "/bin/python3", "-c", "import time; time.sleep(60)",
+                                  os.path.join(self.t, "grok-dns-proxy.py")])
+        self.addCleanup(stuck.kill)
+        reaper = threading.Thread(target=stuck.wait)   # the wrapper waits until the process is gone
+        reaper.start()
+        Path(self.t, "proxy.pid").write_text("%d %d\n" % (stuck.pid, free_port()))
+        self.grok("b")
+        reaper.join(5)
+        self.assertEqual(stuck.returncode, -signal.SIGTERM)
+        self.assertIn("leader kill", self.calls())     # an earlier leader used the replaced proxy
 
     def test_occupied_port_moves_and_restarts_leader(self):
         self.grok("a")
