@@ -35,7 +35,8 @@ Read this before installing.
   all apps, so any app on the phone can connect to the proxy. It only dials
   public addresses on port 443, but traffic an app sends through it leaves
   the phone as Termux's traffic, so per-app firewall or VPN rules for that
-  app do not apply to it.
+  app do not apply to it. An app can also hold all 128 tunnels open; grok
+  then cannot connect until some of them close.
 - **The download check is an integrity check.** The `.sha256` file comes from
   the same server as the binary, so it detects a corrupted download, not a
   compromised server.

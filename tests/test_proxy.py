@@ -269,6 +269,11 @@ class ProxyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("405", await read_status(r))
         w.close()
 
+    async def test_listens_on_127_0_0_1_only(self):
+        # A proxy bound to every interface would also answer on the rest of 127/8.
+        with self.assertRaises(ConnectionRefusedError):
+            await asyncio.open_connection("127.0.0.2", self.port)
+
     async def test_refuses_other_ports(self):
         _, w, status = await self.connect("example.com:80")
         self.assertIn("403", status)

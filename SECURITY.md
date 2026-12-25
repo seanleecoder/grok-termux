@@ -36,8 +36,8 @@ In scope, for example:
 
 - grok's own sandbox is off: commands grok runs have the full permissions of
   the Termux app.
-- Any app on the phone can use the proxy to
-  reach public addresses on port 443 as Termux.
+- Any app on the phone can use the proxy to reach public addresses on port
+  443 as Termux, and can hold all 128 tunnels so that grok cannot connect.
 - The `.sha256` the install instructions check comes from the same server as
   the binary.
 - grok-termux patches and runs xAI's binary on a platform xAI does not

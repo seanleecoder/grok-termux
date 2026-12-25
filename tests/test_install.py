@@ -97,6 +97,18 @@ class InstallTest(unittest.TestCase):
         self.assertIn("stopped the loopback proxy", self.install(code=1))
         self.assertNotEqual(child.wait(5), 0)
 
+    def test_a_stale_pidfile_never_stops_another_process(self):
+        self.install(code=1)
+        other = subprocess.Popen([sys.executable, "-c", "import sys; print(flush=True); sys.stdin.read()"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(other.communicate)
+        self.addCleanup(other.kill)
+        other.stdout.readline()
+        (self.termux / "proxy.pid").write_text("%d 4242\n" % other.pid)
+        (self.termux / "grok-dns-proxy.py").write_text("# an older version\n")
+        self.assertNotIn("stopped", self.install(code=1))
+        self.assertIsNone(other.poll())
+
 
 if __name__ == "__main__":
     unittest.main()
