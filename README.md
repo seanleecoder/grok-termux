@@ -192,8 +192,8 @@ DNS and VPN) and `NO_PROXY` (loopback added); it removes `LD_PRELOAD`.
 ## Uninstall
 
 ```bash
-grok leader kill                                      # stop grok's background service
-kill "$(cut -d' ' -f1 ~/.grok/termux/proxy.pid)"      # stop the loopback proxy
+grok leader kill                                 # stop grok's background service
+pkill -f ~/.grok/termux/grok-dns-proxy.py        # stop the loopback proxy
 rm -r ~/.grok/termux ~/.local/bin/grok /data/data/com.termux/gld
 ```
 
