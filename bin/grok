@@ -310,6 +310,15 @@ finish_recovery() {
   rm -f -- "$PENDING" || die "cannot clear update recovery record"
 }
 
+set_aside_backup() {  # active basename, digest
+  # A release can be replaced under its own file name. The backup of the earlier build then
+  # gets a name of its own, or the next backup overwrites it and a rollback skips it.
+  local bak="$T/rollback/$1" sha
+  [[ -f "$bak" && ! -L "$bak" && -x "$bak" ]] || return 0
+  sha=$(file_sha "$bak") || return 1
+  [ "$sha" = "$2" ] || mv -Tf -- "$bak" "${bak%-linux-aarch64}-${sha:0:8}-linux-aarch64"
+}
+
 termux_rollback() {
   local cur cand name sha
   ensure_gld
@@ -321,6 +330,7 @@ termux_rollback() {
   fi
 
   cur=$(readlink -f -- "$BIN" 2>/dev/null)
+  set_aside_backup "${cur##*/}" "$(file_sha "$cur")" || say "cannot rename the backup of ${cur##*/}"
   cand=$(for f in "$GH"/downloads/agent-host-*-linux-aarch64 "$T"/rollback/agent-host-*-linux-aarch64; do
            [ -f "$f" ] && [ -x "$f" ] && [ "$(readlink -f -- "$f")" != "$cur" ] \
              && [ "${f##*/}" != "${cur##*/}" ] && stat -c '%Y %n' -- "$f"
@@ -352,6 +362,7 @@ termux_update() {
   curname=${cur##*/}
   bak="$T/rollback/$curname"
   mkdir -p -- "$T/rollback" || die "cannot create $T/rollback"
+  set_aside_backup "$curname" "$cursha" || die "cannot rename the older backup $bak"
   if [[ ! -L "$bak" && -x "$bak" && "$(file_sha "$bak")" == "$cursha" ]]; then
     touch -- "$bak" || die "cannot refresh $bak"
   else

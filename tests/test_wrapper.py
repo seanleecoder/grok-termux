@@ -594,6 +594,26 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("switched to agent-host-1.0.0", p.stderr)
         self.assertTrue(os.path.exists(os.path.join(self.gh, "downloads", "agent-host-1.0.0-linux-aarch64")))
 
+    def test_release_replaced_under_its_own_name_can_be_rolled_back(self):
+        name = self.download("1.0.0").name
+        original = self.download("1.0.0").read_bytes()
+        self.grok("--termux-update", extra={"FAKE_UPDATE": "good", "FAKE_SAME_NAME": "1"})
+        self.assertIn("grok 2.0.0", self.grok("--version").stdout)
+        self.grok("--termux-rollback")
+        self.assertIn("grok 1.0.0", self.grok("--version").stdout)
+        self.assertEqual(self.active.resolve().read_bytes(), original)
+        self.assertIn("V=2.0.0", Path(self.gh, "downloads", name).read_text())  # Kept, so this can be undone:
+        self.grok("--termux-rollback")
+        self.assertIn("grok 2.0.0", self.grok("--version").stdout)
+
+    def test_later_update_keeps_the_backup_of_a_release_replaced_under_its_own_name(self):
+        original = self.download("1.0.0").read_bytes()
+        self.grok("--termux-update", extra={"FAKE_UPDATE": "good", "FAKE_SAME_NAME": "1"})
+        self.grok("--termux-update", extra={"FAKE_UPDATE": "none"})
+        self.assertIn(original, [path.read_bytes() for path in Path(self.t, "rollback").iterdir()])
+        self.grok("--termux-rollback")
+        self.assertIn("grok 1.0.0", self.grok("--version").stdout)
+
     def test_update_restores_clobbered_wrapper_even_without_new_version(self):
         self.grok("a")
         p = self.grok("--termux-update", extra={"FAKE_UPDATE": "none", "FAKE_CLOBBER": "1"}, check=False)
