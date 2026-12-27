@@ -11,6 +11,12 @@ All notable changes to this project are documented here. The format follows
 - `install.py` only copies files. It checks `~/.grok/config.toml` and prints the
   settings to add instead of editing the file, and exits 1 while some are missing.
 
+### Fixed
+
+- When a grok release was replaced under the same file name, `grok --termux-rollback`
+  could not return to the earlier build, and the next `grok --termux-update` overwrote
+  its backup, even when there was nothing to update.
+
 ### Removed
 
 - `install.py --uninstall`, `--dry-run` and `--home`. The README lists the commands
