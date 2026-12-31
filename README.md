@@ -18,7 +18,7 @@ is a wrapper and three small helpers that fix them:
 
 | Problem on Termux | Fix |
 | --- | --- |
-| grok's sandbox uses Landlock; on some Android vendor kernels a Landlock call restarts the device (observed on a Samsung Galaxy SM-S942B, Android 17, kernel 6.12.69-android16) | `grok-seccomp-exec.py` starts grok under a seccomp filter that makes `landlock_create_ruleset/add_rule/restrict_self` fail with `ENOSYS` for grok and every process it starts; `GROK_SANDBOX=off` as well |
+| grok's sandbox uses Landlock; on some Android phones, using it can restart the device, and unsaved work is lost | `grok-seccomp-exec.py` starts grok under a seccomp filter that makes `landlock_create_ruleset/add_rule/restrict_self` fail with `ENOSYS` for grok and every process it starts; `GROK_SANDBOX=off` as well |
 | grok unpacks a glibc Node (its background service) and Deno into `~/.grok/runtime`, and re-unpacks them when their size or mtime changes | `interp-patch.py` rewrites their `PT_INTERP` in place, same size and mtime, to `/data/data/com.termux/gld`, a symlink to Termux's glibc loader (`glibc-runner`) |
 | the static front end resolves DNS through `/etc/resolv.conf`, which Android does not have | `grok-dns-proxy.py`, a loopback HTTPS CONNECT proxy in Termux Python (Android's resolver); port 443 and public addresses only; it tries IPv6 and IPv4 addresses side by side, so a network with a broken IPv6 or NAT64 path still works |
 | glibc Node cannot have Termux's bionic `termux-exec` in `LD_PRELOAD` | grok runs without it; `~/.grok/config.toml` `[env]` gives it back to the commands grok runs and empties the proxy variables for them |
@@ -53,8 +53,8 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
   `com.termux`). The Google Play build is not tested.
 - Python 3.11 or newer (Termux's `python` package), `git`, `curl`,
   `glibc-repo` and `glibc-runner`.
-- Tested with grok 2.0.13 on a Samsung Galaxy SM-S942B (Android 17),
-  termux-exec 2.5.0 and Python 3.14. Later grok releases may need changes;
+- Tested with grok 2.0.13 on one arm64 phone with Android 17, termux-exec
+  2.5.0 and Python 3.14. Later grok releases may need changes;
   `grok --termux-update` checks a new version and rolls back if it fails.
 
 ## Install
